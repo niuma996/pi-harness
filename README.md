@@ -95,9 +95,9 @@ The pi base packages are **peer** dependencies, pinned to the exact tested set:
 
 ```jsonc
 "peerDependencies": {
-  "@earendil-works/pi-ai": "1.5.2",
-  "@earendil-works/chord": "1.5.2",
-  "@earendil-works/pi-telemetry": "1.5.2"
+  "@earendil-works/pi-ai": "1.8.0",
+  "@earendil-works/chord": "1.8.0",
+  "@earendil-works/pi-telemetry": "1.8.0"
 }
 ```
 
@@ -107,10 +107,10 @@ has no harness) and none on `@earendil-works/pi-durable` (a separate migration t
 What is frozen here is the **harness/session API and the JSONL format**. The **model stack
 tracks upstream through tested harness releases**. Upgrade this package together with the Pi
 peer versions it declares to receive model, auth and provider fixes. Other versions, including
-newer patches such as 1.5.3, do not satisfy the exact peer requirements; npm can reject their
+newer patches such as 1.8.1, do not satisfy the exact peer requirements; npm can reject their
 installation with `ERESOLVE`. This deliberately blocks unverified upstream API changes.
 
-Version 0.2.0 requires pi-ai, chord and pi-telemetry 1.5.2. Keep the three peers on the tested 1.5.2 set.
+Version 0.3.0 requires pi-ai, chord and pi-telemetry 1.8.0. Keep the three peers on the tested 1.8.0 set.
 `withTelemetryContext()` still accepts a recorder or an active span. Active spans interoperate
 with chord's `withTelemetry()`; recorder-backed model calls create a scoped
 `pi.harness.model_request` parent that remains open through response consumption.
