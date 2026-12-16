@@ -710,7 +710,10 @@ describe("runtime structural drive", () => {
 			ready,
 			{ kind: "run", promptEntryIds: ["tip"] },
 			{
-				entries: [{ id: "tip", parentId: null, type: "message", message: user("large prompt") }],
+				entries: [
+					{ id: "m1", parentId: null, type: "message", message: user("earlier context") },
+					{ id: "tip", parentId: "m1", type: "message", message: fauxAssistantMessage("large reply") },
+				],
 			},
 		);
 		fixture.faux.setResponses([
@@ -738,6 +741,95 @@ describe("runtime structural drive", () => {
 		const response = await fixture.session.getEntry(fixture.lane.state.tipId!, BACKGROUND_CONTEXT);
 		expect(response).toMatchObject({ type: "message", message: { stopReason: "error" } });
 		expect(fixture.events.map((event) => event.type)).toContain("compaction_start");
+	});
+
+	it("fails fast with provider error when overflow has nothing cuttable", async () => {
+		const fixture = await createFixture();
+		const ready = {
+			...runScope({ enabled: true, reserveTokens: 16_384, keepRecentTokens: 44_800 }),
+			at: "assistant.ready",
+			generationContext: {
+				stepId: "step",
+				triggerEntryId: "tip",
+				configuration: fixture.configuration,
+				streamOptions: {},
+				retryPolicy: { maxAttempts: 2, baseDelayMs: 10, maxAgentDelayMs: 30_000 },
+				overflowRecoveryUsed: false,
+			},
+			nextAttempt: 1,
+		} as const;
+		await installOperation(
+			fixture,
+			ready,
+			{ kind: "run", promptEntryIds: ["tip"] },
+			{
+				entries: [{ id: "tip", parentId: null, type: "message", message: user("large prompt") }],
+			},
+		);
+		fixture.faux.setResponses([
+			fauxAssistantMessage("", {
+				stopReason: "error",
+				errorMessage: "prompt exceeds the context window",
+			}),
+		]);
+
+		expect(await runGeneration(fixture.lane, fixture.drive, ready)).toMatchObject({
+			kind: "settled",
+			outcome: {
+				operationId,
+				kind: "run",
+				status: "failed",
+				error: { code: "assistant_error", message: "prompt exceeds the context window" },
+			},
+		});
+		expect(fixture.events.map((event) => event.type)).not.toContain("compaction_start");
+	});
+
+	it("tightens keepRecentTokens on overflow when multi-message history is smaller than the window budget", async () => {
+		const fixture = await createFixture();
+		const ready = {
+			...runScope({ enabled: true, reserveTokens: 16_384, keepRecentTokens: 44_800 }),
+			at: "assistant.ready",
+			generationContext: {
+				stepId: "step",
+				triggerEntryId: "tip",
+				configuration: fixture.configuration,
+				streamOptions: {},
+				retryPolicy: { maxAttempts: 2, baseDelayMs: 10, maxAgentDelayMs: 30_000 },
+				overflowRecoveryUsed: false,
+			},
+			nextAttempt: 1,
+		} as const;
+		await installOperation(
+			fixture,
+			ready,
+			{ kind: "run", promptEntryIds: ["tip"] },
+			{
+				entries: [
+					{ id: "m1", parentId: null, type: "message", message: user(`u1 ${"a".repeat(8_000)}`) },
+					{ id: "m2", parentId: "m1", type: "message", message: fauxAssistantMessage(`a1 ${"b".repeat(8_000)}`) },
+					{ id: "m3", parentId: "m2", type: "message", message: user(`u2 ${"c".repeat(8_000)}`) },
+					{ id: "tip", parentId: "m3", type: "message", message: fauxAssistantMessage(`a2 ${"d".repeat(8_000)}`) },
+				],
+			},
+		);
+		fixture.faux.setResponses([
+			fauxAssistantMessage("", {
+				stopReason: "error",
+				errorMessage: "prompt exceeds the context window",
+			}),
+		]);
+
+		expect(await runGeneration(fixture.lane, fixture.drive, ready)).toEqual({ kind: "continue" });
+		const deciding = currentState(fixture);
+		if (deciding.at !== "summary.deciding") throw new Error("overflow did not enter compaction");
+		const storedPrep = await fixture.session.getValue(
+			storedValues.operationPreparation(operationId, deciding.task.taskId),
+			BACKGROUND_CONTEXT,
+		);
+		if (storedPrep?.value.kind !== "compaction") throw new Error("missing durable compaction preparation");
+		expect(storedPrep.value.messagesToSummarize.length + storedPrep.value.turnPrefixMessages.length).toBeGreaterThan(0);
+		expect(storedPrep.value.retainedTail.length).toBeLessThan(4);
 	});
 
 	it("publishes a hook compaction and terminal cleanup atomically without assistant lifecycle", async () => {

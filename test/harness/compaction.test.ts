@@ -232,6 +232,107 @@ describe("harness compaction", () => {
 		expect(findCutPoint([user, compaction, assistant], 0, 3, 1).firstKeptEntryIndex).toBe(2);
 	});
 
+	it("cuts at the owning assistant when trailing toolResult exceeds keepRecentTokens", () => {
+		const u0 = createMessageEntry(createUserMessage("first"));
+		const a0 = createMessageEntry(createAssistantMessage("reply"), u0.id);
+		const u1 = createMessageEntry(createUserMessage("second"), a0.id);
+		const a1 = createMessageEntry(
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call-1", name: "shell", arguments: {} }],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				usage: createMockUsage(100, 20),
+				stopReason: "toolUse",
+				timestamp: Date.now(),
+			},
+			u1.id,
+		);
+		const t1 = createMessageEntry(
+			{
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "shell",
+				content: [{ type: "text", text: "z".repeat(80_000) }],
+				isError: false,
+				timestamp: Date.now(),
+			},
+			a1.id,
+		);
+
+		const cut = findCutPoint([u0, a0, u1, a1, t1], 0, 5, 100);
+		expect(cut).toEqual({ firstKeptEntryIndex: 3, turnStartIndex: 2, isSplitTurn: true });
+
+		const prepared = getOrThrow(
+			prepareCompaction([u0, a0, u1, a1, t1], {
+				enabled: true,
+				reserveTokens: 16_384,
+				keepRecentTokens: 100,
+			}),
+		);
+		expect(prepared?.messagesToSummarize).toHaveLength(2);
+		expect(prepared?.turnPrefixMessages).toHaveLength(1);
+		expect(prepared?.retainedTail).toHaveLength(2);
+	});
+
+	it("cuts at the owning assistant across multiple trailing toolResults and single-turn tool batches", () => {
+		const u0 = createMessageEntry(createUserMessage("single turn request"));
+		const a0 = createMessageEntry(
+			{
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: "call-1", name: "shell", arguments: {} },
+					{ type: "toolCall", id: "call-2", name: "read", arguments: {} },
+				],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				usage: createMockUsage(100, 20),
+				stopReason: "toolUse",
+				timestamp: Date.now(),
+			},
+			u0.id,
+		);
+		const t1 = createMessageEntry(
+			{
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "shell",
+				content: [{ type: "text", text: "x".repeat(400) }],
+				isError: false,
+				timestamp: Date.now(),
+			},
+			a0.id,
+		);
+		const t2 = createMessageEntry(
+			{
+				role: "toolResult",
+				toolCallId: "call-2",
+				toolName: "read",
+				content: [{ type: "text", text: "y".repeat(400) }],
+				isError: false,
+				timestamp: Date.now(),
+			},
+			t1.id,
+		);
+
+		// Neither t1 nor t2 alone hits 150 tokens (each is 100), together they hit 200 >= 150.
+		const cut = findCutPoint([u0, a0, t1, t2], 0, 4, 150);
+		expect(cut).toEqual({ firstKeptEntryIndex: 1, turnStartIndex: 0, isSplitTurn: true });
+
+		const prepared = getOrThrow(
+			prepareCompaction([u0, a0, t1, t2], {
+				enabled: true,
+				reserveTokens: 16_384,
+				keepRecentTokens: 150,
+			}),
+		);
+		expect(prepared?.messagesToSummarize).toHaveLength(0);
+		expect(prepared?.turnPrefixMessages).toHaveLength(1);
+		expect(prepared?.retainedTail).toHaveLength(3);
+	});
+
 	it("estimates tokens and context usage across supported message roles", () => {
 		const usage = createMockUsage(10, 5, 3, 2);
 		const assistant = createAssistantMessage("assistant", usage);

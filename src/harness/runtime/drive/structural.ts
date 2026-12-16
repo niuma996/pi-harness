@@ -10,7 +10,7 @@ import type { HarnessEvent } from "../../agent-harness.ts";
 import type { BranchPreparation, BranchSummaryResult } from "../../compaction/branch-summarization.ts";
 import { generateBranchSummaryWithRequest } from "../../compaction/branch-summarization.ts";
 import type { CompactionPreparation, CompactResult, SummaryRequest } from "../../compaction/compaction.ts";
-import { compactWithRequest, prepareCompaction, shouldCompact } from "../../compaction/compaction.ts";
+import { compactWithRequest, estimateTokens, prepareCompaction, shouldCompact } from "../../compaction/compaction.ts";
 import { type Context, withAbortSignal } from "../../context.ts";
 import { AbortRequested } from "../../execution/effect-gate.ts";
 import { applyStreamOptionsPatch } from "../../hooks.ts";
@@ -1151,6 +1151,14 @@ export async function prepareCompactionThreshold<TContext extends object | undef
 	};
 }
 
+/**
+ * Share of compactable `chars/4` tokens kept when overflow forces tightening.
+ * Leaves a usable recent tail when the window-proportional `keepRecentTokens`
+ * exceeds the compactable messages (e.g. due to system prompt, tool schemas, or
+ * high token density pushing provider usage past the context window).
+ */
+const OVERFLOW_KEEP_RATIO = 0.3;
+
 /** Prepare one overflow compaction before the response settlement transaction. */
 export async function prepareOverflowCompaction<TContext extends object | undefined>(
 	lane: Lane<TContext>,
@@ -1163,9 +1171,43 @@ export async function prepareOverflowCompaction<TContext extends object | undefi
 	const prepared = prepareCompaction(path.value, generation.settings.compaction);
 	if (!prepared.ok) throw prepared.error;
 	if (prepared.value === undefined) return undefined;
+	let selected = prepared.value;
+	if (
+		selected.messagesToSummarize.length === 0 &&
+		selected.turnPrefixMessages.length === 0 &&
+		selected.retainedTail.length > 0
+	) {
+		const compactableTokens = selected.retainedTail.reduce(
+			(sum, message) => sum + estimateTokens(message),
+			0,
+		);
+		const adaptiveKeep = Math.max(1, Math.floor(compactableTokens * OVERFLOW_KEEP_RATIO));
+		const seen = new Set<number>();
+		for (const keepRecentTokens of [adaptiveKeep, 1, 0]) {
+			if (keepRecentTokens >= generation.settings.compaction.keepRecentTokens || seen.has(keepRecentTokens)) {
+				continue;
+			}
+			seen.add(keepRecentTokens);
+			const tightened = prepareCompaction(path.value, {
+				...generation.settings.compaction,
+				keepRecentTokens,
+			});
+			if (!tightened.ok) throw tightened.error;
+			if (
+				tightened.value !== undefined &&
+				(tightened.value.messagesToSummarize.length > 0 || tightened.value.turnPrefixMessages.length > 0)
+			) {
+				selected = tightened.value;
+				break;
+			}
+		}
+	}
+	if (selected.messagesToSummarize.length === 0 && selected.turnPrefixMessages.length === 0) {
+		return undefined;
+	}
 	return {
 		taskId: lane.session.idGenerator.next(),
-		preparation: durableCompactionPreparation(prepared.value),
+		preparation: durableCompactionPreparation(selected),
 	};
 }
 

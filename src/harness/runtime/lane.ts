@@ -505,8 +505,10 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 		let messages: AgentMessage[];
 		switch (request.kind) {
 			case "prompt":
-				if (typeof request.prompt !== "string") {
-					messages = Array.isArray(request.prompt) ? request.prompt : [request.prompt];
+				if ("queuedSteer" in request && request.queuedSteer !== undefined) {
+					messages = [...request.prompt];
+				} else if (typeof request.prompt !== "string") {
+					messages = Array.isArray(request.prompt) ? [...request.prompt] : [request.prompt];
 				} else {
 					const images = request.images ?? [];
 					messages =
@@ -569,6 +571,16 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 				);
 			}
 		}
+		const queuedSteer = request.kind === "prompt" && "queuedSteer" in request ? request.queuedSteer : undefined;
+		if (queuedSteer && messages.length > 0) {
+			return Result.err(
+				new InvalidMessage({
+					lane: this.name,
+					reason: "invalid_queued_steer",
+					message: "queuedSteer cannot be combined with non-empty prompt messages",
+				}),
+			);
+		}
 		const prompt = messages.map((message) => ({ id: this.session.idGenerator.next(startedAt), message }));
 
 		return this.command<OperationAdmissionResult>(async (state, reader) => {
@@ -585,11 +597,27 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 					),
 				};
 			}
-			const { selected: selectedItems, remainder: inbox } = selectAcceptedInbox(
-				state.inbox,
-				acceptanceConfig.steeringMode,
-				acceptanceConfig.followUpMode,
-			);
+			if (queuedSteer && state.lastOperationId !== queuedSteer.afterOperationId) {
+				return {
+					kind: "return",
+					result: Result.err(
+						new InvalidMessage({
+							lane: this.name,
+							reason: "stale_operation",
+							message: "The interrupted run is no longer the latest operation",
+						}),
+					),
+				};
+			}
+			const selectedSteerIds = queuedSteer && new Set(queuedSteer.entryIds);
+			const isSelectedSteer = (item: InboxItem): boolean =>
+				item.kind === "steer" && selectedSteerIds !== undefined && selectedSteerIds.has(item.entryId);
+			const { selected: selectedItems, remainder: inbox } = selectedSteerIds
+				? {
+						selected: state.inbox.filter(isSelectedSteer),
+						remainder: state.inbox.filter((item) => !isSelectedSteer(item)),
+					}
+				: selectAcceptedInbox(state.inbox, acceptanceConfig.steeringMode, acceptanceConfig.followUpMode);
 			const captured = await Promise.all(
 				selectedItems.map(async (item) => {
 					const stored = await reader.getValue(pendingEntry(item.entryId), context);
@@ -635,7 +663,10 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 				lane: this.name,
 				sourceTipId: state.tipId,
 				startedAt,
-				intent: { kind: "run" as const, promptEntryIds: prompt.map(({ id }) => id) },
+				intent: {
+					kind: "run" as const,
+					promptEntryIds: queuedSteer ? selectedItems.map(({ entryId }) => entryId) : prompt.map(({ id }) => id),
+				},
 			};
 			const operationState: StartingOperation = {
 				at: "starting",
@@ -1003,13 +1034,17 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 	}
 
 	/** Package-private durable cancellation primitive. Public exposure remains guarded until M8. */
-	async requestOperationAbort(operationId: string, context: Context): Promise<AbortRequestResult> {
+	async requestOperationAbort(
+		operationId: string,
+		context: Context,
+		queuedSteerIds?: ReadonlySet<string>,
+	): Promise<AbortRequestResult> {
 		if (this.closedError instanceof HarnessClosed) {
 			return Result.err(new Closed({ message: this.closedError.message }));
 		}
 		this.assertOpen();
 
-		const drive = this.activeDrive?.operationId === operationId ? this.activeDrive : undefined;
+		let drive = this.activeDrive?.operationId === operationId ? this.activeDrive : undefined;
 		let resolveCancellation!: () => void;
 		let rejectCancellation!: (error: unknown) => void;
 		const cancellation = new Promise<void>((resolve, reject) => {
@@ -1017,7 +1052,7 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 			rejectCancellation = reject;
 		});
 		void cancellation.catch(() => {});
-		drive?.beginAbort(cancellation);
+		if (queuedSteerIds === undefined) drive?.beginAbort(cancellation);
 		let gateSettled = false;
 		const settleGate = (signal: boolean): void => {
 			if (gateSettled) return;
@@ -1038,13 +1073,32 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 					};
 				}
 				if (operation.state.control.status === "cancel_requested") {
+					// Stay idempotent across repeated aborts, including after a queue-preserving
+					// abort: queued items are left for the next accept() rather than drained here.
 					return {
 						kind: "return",
 						result: Result.ok({ operationId, newlyRequested: false, steer: [], followUp: [] }),
 					};
 				}
+				if (queuedSteerIds !== undefined) {
+					if (
+						operation.meta.intent.kind !== "run" ||
+						!state.inbox.some((item) => item.kind === "steer" && queuedSteerIds.has(item.entryId))
+					) {
+						return {
+							kind: "return",
+							result: Result.ok({ operationId, newlyRequested: false, steer: [], followUp: [] }),
+						};
+					}
+					// A stale request must not close the active drive's effect gate.
+					drive = this.activeDrive?.operationId === operationId ? this.activeDrive : undefined;
+					drive?.beginAbort(cancellation);
+				}
 
-				const removed = state.inbox.filter((item) => item.kind === "steer" || item.kind === "followUp");
+				const removed =
+					queuedSteerIds === undefined
+						? state.inbox.filter((item) => item.kind === "steer" || item.kind === "followUp")
+						: [];
 				const payloads = await Promise.all(
 					removed.map(async (item) => {
 						const stored = await reader.getValue(pendingEntry(item.entryId), context);
@@ -1060,10 +1114,14 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 				const followUp = payloads.filter(({ item }) => item.kind === "followUp").map(({ message }) => message);
 				const removedIds = new Set(removed.map((item) => item.entryId));
 				const inbox = state.inbox.filter((item) => !removedIds.has(item.entryId));
-				const queues = await readLaneQueues(reader, inbox, context);
+				const queues = removed.length === 0 ? [] : await readLaneQueues(reader, inbox, context);
 				const operationState: OperationState = {
 					...operation.state,
-					control: { status: "cancel_requested", requestedAt: Date.now() },
+					control: {
+						status: "cancel_requested",
+						requestedAt: Date.now(),
+						...(queuedSteerIds === undefined ? {} : { queuePreserved: true as const }),
+					},
 				};
 				return {
 					kind: "commit",
@@ -1083,6 +1141,7 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 							operationId,
 							steer,
 							followUp,
+							...(queuedSteerIds === undefined ? {} : { queuePreserved: true as const }),
 							lane: this.name,
 						},
 						...(removed.length === 0 ? [] : [{ type: "queue_update" as const, queues, lane: this.name }]),
@@ -1091,7 +1150,7 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 			}, context);
 			// A fresh Drive may observe an already-durable marker; pull its gate on the repeat path too. A mismatch
 			// can leave only the stale Drive's admission gate in aborting state; its cancellation wait is still released.
-			settleGate(result.ok && result.value.newlyRequested === false);
+			settleGate(queuedSteerIds === undefined && result.ok && result.value.newlyRequested === false);
 			return result;
 		} catch (error) {
 			if (!gateSettled) rejectCancellation(error);
@@ -1099,8 +1158,12 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 		}
 	}
 
-	requestAbort(operationId: string, context: Context): Promise<AbortRequestResult> {
-		return this.requestOperationAbort(operationId, context);
+	requestAbort(
+		operationId: string,
+		context: Context,
+		options?: { queuedSteerIds: readonly string[] },
+	): Promise<AbortRequestResult> {
+		return this.requestOperationAbort(operationId, context, options && new Set(options.queuedSteerIds));
 	}
 
 	inspectExecution(context: Context): Promise<LaneExecutionInfo> {

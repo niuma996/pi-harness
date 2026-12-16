@@ -390,11 +390,16 @@ export function findCutPoint(
 		const messageTokens = estimateTokens(entry.message as AgentMessage);
 		accumulatedTokens += messageTokens;
 		if (accumulatedTokens >= keepRecentTokens) {
+			let matched = false;
 			for (let c = 0; c < cutPoints.length; c++) {
 				if (cutPoints[c] >= i) {
 					cutIndex = cutPoints[c];
+					matched = true;
 					break;
 				}
+			}
+			if (!matched) {
+				cutIndex = cutPoints[cutPoints.length - 1];
 			}
 			break;
 		}

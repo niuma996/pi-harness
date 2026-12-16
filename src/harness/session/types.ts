@@ -94,6 +94,7 @@ export type Control =
 	| {
 			status: "cancel_requested";
 			requestedAt: number;
+			queuePreserved?: true;
 	  };
 
 export interface OperationError {
@@ -109,6 +110,7 @@ export interface OperationResultRecord {
 	operationId: string;
 	kind: OperationMeta["intent"]["kind"];
 	status: TerminalStatus;
+	queuePreserved?: true;
 	error?: OperationError;
 	fromTipId: string | null;
 	tipId: string | null;

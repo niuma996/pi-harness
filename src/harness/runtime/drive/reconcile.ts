@@ -65,7 +65,10 @@ async function publishAbortedTerminal<TContext extends object | undefined>(
 			if (current.control.status !== "cancel_requested") {
 				throw new SessionInvariantError("Cancellation reconciliation requires cancelled durable control");
 			}
-			const record = operationResultRecord(meta, "aborted", state.tipId);
+			const record = {
+				...operationResultRecord(meta, "aborted", state.tipId),
+				...(current.control.queuePreserved ? { queuePreserved: true as const } : {}),
+			};
 			const cleanup = await operationCleanupWrites(reader, drive.operationId, current, drive.context);
 			const events: HarnessEvent[] = [];
 			if (meta.intent.kind === "run") {

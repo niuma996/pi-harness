@@ -110,7 +110,29 @@ export interface NavigateOptions {
 
 export type OperationRequest =
 	| { kind: "prompt"; operationId?: string; prompt: string; images?: ImageContent[] }
-	| { kind: "prompt"; operationId?: string; prompt: AgentMessage | AgentMessage[]; images?: never }
+	| {
+			kind: "prompt";
+			operationId?: string;
+			prompt: AgentMessage | AgentMessage[];
+			images?: never;
+			queuedSteer?: never;
+	  }
+	| {
+			kind: "prompt";
+			operationId?: string;
+			/**
+			 * Must be empty; `queuedSteer` exists only to promote pending steer entries into
+			 * a replacement run without appending new prompt text or messages.
+			 */
+			prompt: readonly [];
+			images?: never;
+			/**
+			 * Admit whichever of these `entryIds` are still pending as steer entries after
+			 * `afterOperationId`. IDs already consumed or missing from the inbox are ignored
+			 * so concurrent queue consumption does not drop remaining queued steers.
+			 */
+			queuedSteer: { entryIds: readonly string[]; afterOperationId: string };
+	  }
 	| { kind: "skill"; operationId?: string; name: string; additionalInstructions?: string }
 	| { kind: "prompt_template"; operationId?: string; name: string; args?: string[] }
 	| { kind: "compaction"; operationId?: string; customInstructions?: string }
@@ -256,7 +278,13 @@ export type HarnessEventPayload =
 	| { type: "run_start"; runId: string; startedAt: number }
 	| { type: "run_resume"; runId: string }
 	| { type: "run_suspend"; runId: string; reason: "deferred"; deferred: DeferredHandle; poll: number }
-	| { type: "operation_abort"; operationId: string; steer: AgentMessage[]; followUp: AgentMessage[] }
+	| {
+			type: "operation_abort";
+			operationId: string;
+			queuePreserved?: true;
+			steer: AgentMessage[];
+			followUp: AgentMessage[];
+	  }
 	| ({ type: "run_end"; runId: string; fromTipId: string | null; tipId: string | null; endedAt: number } & (
 			| { status: "completed" | "aborted"; error?: never }
 			| { status: "failed"; error: OperationError }
@@ -545,7 +573,19 @@ export interface AgentLane {
 	getResult(operationId: string, context: Context): Promise<OperationResultRecord | undefined>;
 	accept(request: OperationRequest, context: Context): Promise<OperationAdmissionResult>;
 	drive(options: DriveOptions, context: Context): Promise<DriveResult>;
-	requestAbort(operationId: string, context: Context): Promise<AbortRequestResult>;
+	/**
+	 * Request cancellation of `operationId`.
+	 *
+	 * When `options.queuedSteerIds` is supplied, only aborts if the active operation is a run
+	 * and at least one listed id is still pending as a steer entry, preserving all queued items
+	 * instead of draining them. An empty or stale `queuedSteerIds` list is a no-op
+	 * (`newlyRequested: false`).
+	 */
+	requestAbort(
+		operationId: string,
+		context: Context,
+		options?: { queuedSteerIds: readonly string[] },
+	): Promise<AbortRequestResult>;
 	inspectExecution(context: Context): Promise<LaneExecutionInfo>;
 	prompt(text: string, images: ImageContent[] | undefined, context: Context): Promise<RunResult>;
 	prompt(message: AgentMessage | AgentMessage[], context: Context): Promise<RunResult>;

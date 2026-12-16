@@ -6,6 +6,7 @@ import {
 	HarnessClosed,
 	HarnessFault,
 	type OperationAdmission,
+	type OperationRequest,
 	type Resources,
 } from "../../../src/harness/agent-harness.ts";
 import { BACKGROUND_CONTEXT, withCancel, withTelemetryContext } from "../../../src/harness/context.ts";
@@ -640,5 +641,147 @@ describe("runtime public drive", () => {
 		await expect(lane.drive({ operationId: "run" }, BACKGROUND_CONTEXT)).rejects.toBeInstanceOf(HarnessFault);
 		expect(runtimeLane.activeDrive).toBeUndefined();
 		await expect(lane.getTipId(BACKGROUND_CONTEXT)).rejects.toBeInstanceOf(HarnessFault);
+	});
+
+	it("treats stale or empty queuedSteerIds in requestAbort as a no-op", async () => {
+		const { lane } = await createFixture();
+		await acceptRun(lane, "run-1");
+		const steer1 = await lane.steer("steer-1", undefined, BACKGROUND_CONTEXT);
+		if (!steer1.ok) throw new Error("Failed to queue steer");
+
+		expect(
+			await lane.requestAbort("run-1", BACKGROUND_CONTEXT, { queuedSteerIds: ["missing-id"] }),
+		).toEqual({
+			ok: true,
+			value: { operationId: "run-1", newlyRequested: false, steer: [], followUp: [] },
+		});
+		expect(
+			await lane.requestAbort("run-1", BACKGROUND_CONTEXT, { queuedSteerIds: [] }),
+		).toEqual({
+			ok: true,
+			value: { operationId: "run-1", newlyRequested: false, steer: [], followUp: [] },
+		});
+		expect(await lane.inspectExecution(BACKGROUND_CONTEXT)).toMatchObject({
+			current: { id: "run-1", status: "open" },
+		});
+	});
+
+	it("preserves queued items on queued-steer abort and keeps repeat plain abort idempotent", async () => {
+		const { lane, runtimeLane, harness } = await createFixture();
+		const events: Array<{ type: string; operationId?: string; queuePreserved?: true }> = [];
+		harness.events.on("operation_abort", (event) => {
+			events.push(event);
+		});
+
+		await acceptRun(lane, "run-1");
+		const steer1 = await lane.steer("steer-1", undefined, BACKGROUND_CONTEXT);
+		const follow = await lane.followUp("follow-1", undefined, BACKGROUND_CONTEXT);
+		if (!steer1.ok || !follow.ok) throw new Error("Failed to queue messages");
+
+		expect(
+			await lane.requestAbort("run-1", BACKGROUND_CONTEXT, { queuedSteerIds: [steer1.value.entryId] }),
+		).toEqual({
+			ok: true,
+			value: { operationId: "run-1", newlyRequested: true, steer: [], followUp: [] },
+		});
+		// Repeat plain abort after a queue-preserving abort stays idempotent and keeps the preserved queue.
+		expect(await lane.requestAbort("run-1", BACKGROUND_CONTEXT)).toEqual({
+			ok: true,
+			value: { operationId: "run-1", newlyRequested: false, steer: [], followUp: [] },
+		});
+		expect(runtimeLane.state.inbox.map((item) => item.entryId)).toEqual([
+			steer1.value.entryId,
+			follow.value.entryId,
+		]);
+		expect(events).toEqual([
+			{
+				type: "operation_abort",
+				operationId: "run-1",
+				queuePreserved: true,
+				steer: [],
+				followUp: [],
+				lane: "main",
+			},
+		]);
+		expect(await lane.drive({ operationId: "run-1" }, BACKGROUND_CONTEXT)).toMatchObject({
+			ok: true,
+			value: { kind: "settled", outcome: { operationId: "run-1", status: "aborted", queuePreserved: true } },
+		});
+	});
+
+	it("rejects queuedSteer when combined with non-empty prompt or stale afterOperationId", async () => {
+		const { lane } = await createFixture();
+		await acceptRun(lane, "run-1");
+		const steer1 = await lane.steer("steer-1", undefined, BACKGROUND_CONTEXT);
+		if (!steer1.ok) throw new Error("Failed to queue steer");
+		await lane.requestAbort("run-1", BACKGROUND_CONTEXT, { queuedSteerIds: [steer1.value.entryId] });
+		await lane.drive({ operationId: "run-1" }, BACKGROUND_CONTEXT);
+
+		// Runtime guard rejects non-empty prompt even if a caller bypasses the narrowed TS type.
+		const nonEmpty = await lane.accept(
+			{
+				kind: "prompt",
+				prompt: [{ role: "user", content: [{ type: "text", text: "extra" }], timestamp: 1 }],
+				queuedSteer: { entryIds: [steer1.value.entryId], afterOperationId: "run-1" },
+			} as unknown as OperationRequest,
+			BACKGROUND_CONTEXT,
+		);
+		expect(nonEmpty).toMatchObject({
+			ok: false,
+			error: { _tag: "InvalidMessage", reason: "invalid_queued_steer" },
+		});
+
+		const wrongOp = await lane.accept(
+			{
+				kind: "prompt",
+				prompt: [],
+				queuedSteer: { entryIds: [steer1.value.entryId], afterOperationId: "other-op" },
+			},
+			BACKGROUND_CONTEXT,
+		);
+		expect(wrongOp).toMatchObject({
+			ok: false,
+			error: { _tag: "InvalidMessage", reason: "stale_operation" },
+		});
+	});
+
+	it("selectively admits matching queuedSteer entries and ignores stale ids", async () => {
+		const { lane, runtimeLane, faux } = await createFixture();
+		await acceptRun(lane, "run-1");
+		const steer1 = await lane.steer("steer-1", undefined, BACKGROUND_CONTEXT);
+		const steer2 = await lane.steer("steer-2", undefined, BACKGROUND_CONTEXT);
+		const follow = await lane.followUp("follow-1", undefined, BACKGROUND_CONTEXT);
+		if (!steer1.ok || !steer2.ok || !follow.ok) throw new Error("Failed to queue messages");
+
+		await lane.requestAbort("run-1", BACKGROUND_CONTEXT, { queuedSteerIds: [steer1.value.entryId] });
+		await lane.drive({ operationId: "run-1" }, BACKGROUND_CONTEXT);
+
+		faux.setResponses([fauxAssistantMessage("steer-1 reply"), fauxAssistantMessage("tail reply")]);
+		const admitted = await lane.accept(
+			{
+				kind: "prompt",
+				operationId: "run-2",
+				prompt: [],
+				queuedSteer: { entryIds: ["stale-id", steer1.value.entryId], afterOperationId: "run-1" },
+			},
+			BACKGROUND_CONTEXT,
+		);
+		expect(admitted.ok).toBe(true);
+		expect(runtimeLane.state.inbox.map((item) => item.entryId)).toEqual([
+			steer2.value.entryId,
+			follow.value.entryId,
+		]);
+		const preDriveTexts = (await lane.findEntries(undefined, BACKGROUND_CONTEXT))
+			.filter((e): e is Extract<typeof e, { type: "message" }> => e.type === "message")
+			.map((e) => JSON.stringify(e.message));
+		expect(preDriveTexts.some((t) => t.includes("steer-1"))).toBe(true);
+		expect(preDriveTexts.some((t) => t.includes("steer-2"))).toBe(false);
+		expect(preDriveTexts.some((t) => t.includes("follow-1"))).toBe(false);
+
+		const driven = await lane.drive({ operationId: "run-2" }, BACKGROUND_CONTEXT);
+		expect(driven).toMatchObject({
+			ok: true,
+			value: { kind: "settled", outcome: { operationId: "run-2", status: "completed" } },
+		});
 	});
 });
