@@ -92,13 +92,13 @@ pi 基础包是 **peer** 依赖，精确固定为经过验证的版本组合：
 
 ```jsonc
 "peerDependencies": {
-  "@earendil-works/pi-ai": "1.8.0",
-  "@earendil-works/chord": "1.8.0",
-  "@earendil-works/pi-telemetry": "1.8.0"
+  "@earendil-works/pi-ai": "1.10.0",
+  "@earendil-works/chord": "1.10.0",
+  "@earendil-works/pi-telemetry": "1.10.0"
 }
 ```
 
-0.3.0 版本要求 pi-ai、chord 和 pi-telemetry 为经过验证的 1.8.0，请将三个 peer 保持在同一组版本。
+0.4.0 版本要求 pi-ai、chord 和 pi-telemetry 为经过验证的 1.10.0，请将三个 peer 保持在同一组版本。
 `withTelemetryContext()` 继续接受 recorder 或活动 span；活动 span 可与 chord 的
 `withTelemetry()` 互通。使用 recorder 发起模型调用时，会创建覆盖响应消费阶段的
 `pi.harness.model_request` 父 span。自实现 chord `Context` 的调用方需提供 `telemetry` 属性。
@@ -110,7 +110,7 @@ pi 基础包是 **peer** 依赖，精确固定为经过验证的版本组合：
 
 这里冻结的是 **harness/session API 与 JSONL 格式**。**模型栈通过经过验证的 harness 发版跟随上游**；
 请同步升级本包和它声明的 Pi peer 版本，获取模型、鉴权及 provider 修复。其他版本（包括
-1.5.3 这样的新补丁）不满足精确 peer 要求，npm 可能以 `ERESOLVE` 拒绝安装。
+1.10.1 这样的新补丁）不满足精确 peer 要求，npm 可能以 `ERESOLVE` 拒绝安装。
 这是有意阻挡未经验证的上游 API 变化。
 
 ## 实验性 Pico3 视图迁移
