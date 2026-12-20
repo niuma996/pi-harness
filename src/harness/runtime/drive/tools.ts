@@ -394,7 +394,9 @@ async function performToolInvocation<TContext extends object | undefined>(
 	} catch (error) {
 		capability.expire();
 		progress.seal();
-		await progress.drain();
+		// Tool execution already failed or aborted; progress checkpoints are best-effort so the
+		// original error or abort outcome is never masked by a drain failure.
+		await progress.drain().catch(() => undefined);
 		if (!(error instanceof AbortRequested)) throw error;
 		await error.cancellation;
 		return recovery ? interruptedOutcome(cleared.toolCall, undefined) : abortedOutcome(cleared.toolCall);

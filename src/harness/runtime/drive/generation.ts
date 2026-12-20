@@ -178,6 +178,7 @@ async function performGeneration<TContext extends object | undefined>(
 	prepared: PreparedGeneration,
 ): Promise<SettledAssistantMessage> {
 	const response = openAssistantResponse(lane, drive, intent.responseEntryId);
+	let failed = false;
 	try {
 		return await streamHarnessAssistant(
 			prepared.messages,
@@ -225,8 +226,13 @@ async function performGeneration<TContext extends object | undefined>(
 			},
 			drive.context,
 		);
+	} catch (error) {
+		failed = true;
+		throw error;
 	} finally {
-		await response.close();
+		// Preserve the original failure; still surface progress persistence errors on success.
+		if (failed) await response.close().catch(() => undefined);
+		else await response.close();
 	}
 }
 

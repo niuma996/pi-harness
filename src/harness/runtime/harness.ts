@@ -70,6 +70,7 @@ export class Harness<TContext extends object | undefined> implements AgentHarnes
 				systemPrompt: options.systemPrompt,
 				toProviderMessages: options.toProviderMessages ?? ((messages) => convertToLlm(messages)),
 				entryProjectors: options.entryProjectors ?? {},
+				assistantProgressCommitIntervalMs: options.assistantProgressCommitIntervalMs,
 			},
 		};
 		for (const [name, state] of restored) this.lanesByName.set(name, this.buildLane(name, state));
@@ -380,6 +381,12 @@ export async function createAgentHarness<TContext extends object | undefined = o
 	validateToolNames(tools);
 	validateRetryPolicy(options.retry ?? DEFAULT_RETRY_POLICY);
 	validateCompactionSettings(options.compaction ?? DEFAULT_COMPACTION_SETTINGS);
+	if (
+		options.assistantProgressCommitIntervalMs !== undefined &&
+		(!Number.isFinite(options.assistantProgressCommitIntervalMs) || options.assistantProgressCommitIntervalMs < 0)
+	) {
+		throw new TypeError("assistantProgressCommitIntervalMs must be a finite non-negative number");
+	}
 	const seed: LaneConfiguration = {
 		model: { provider: options.model.provider, modelId: options.model.id },
 		thinkingLevel: options.thinkingLevel ?? "off",

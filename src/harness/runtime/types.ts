@@ -36,6 +36,11 @@ export interface Config<TContext extends object | undefined> {
 	readonly systemPrompt: AgentHarnessOptions<TContext>["systemPrompt"];
 	readonly toProviderMessages: NonNullable<AgentHarnessOptions<TContext>["toProviderMessages"]>;
 	readonly entryProjectors: Readonly<NonNullable<AgentHarnessOptions<TContext>["entryProjectors"]>>;
+	/**
+	 * Optional batching window for streamed assistant-frame commits; defaults to 0 (no timed window).
+	 * Values above 0 defer every frame, including the first, behind a fixed non-resetting trailing window.
+	 */
+	readonly assistantProgressCommitIntervalMs?: number;
 }
 
 /** The current durable state owned by one lane. */

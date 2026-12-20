@@ -219,6 +219,7 @@ async function performDeferredPoll<TContext extends object | undefined>(
 			}),
 		);
 
+		let failed = false;
 		try {
 			return await consumeAssistantStream(
 				stream,
@@ -227,8 +228,13 @@ async function performDeferredPoll<TContext extends object | undefined>(
 				requestContext,
 				(error) => controller.abort(error),
 			);
+		} catch (error) {
+			failed = true;
+			throw error;
 		} finally {
-			await response.close();
+			// Preserve the original failure; still surface progress persistence errors on success.
+			if (failed) await response.close().catch(() => undefined);
+			else await response.close();
 		}
 	});
 }

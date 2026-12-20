@@ -100,6 +100,7 @@ function assistantEffectPending(responseEntryId: string): AssistantEffectPending
 async function createFixture(
 	state: OperationState,
 	storage = new FailingStorage(),
+	config: Partial<Config<undefined>> = {},
 ): Promise<{ lane: Lane<undefined>; drive: Drive; storage: FailingStorage }> {
 	const session = new StorageBackedSession(
 		{ id: `progress-${sessions.length}`, createdAt: 1, storageVersion: 1 },
@@ -129,7 +130,7 @@ async function createFixture(
 		(cause) => (cause instanceof Error ? cause : new Error(String(cause))),
 		() => Promise.resolve(),
 		unusedWatch,
-		() => runtimeConfig,
+		() => ({ ...runtimeConfig, ...config }),
 	);
 	await session.mutate(
 		(mutator) =>
@@ -326,6 +327,284 @@ describe("runtime progress channels", () => {
 			(await lane.session.getValue(storedValues.pendingToolOutput(operationId, invocationId), BACKGROUND_CONTEXT))
 				?.value.content,
 		).toEqual([{ type: "text", text: "second" }]);
+	});
+
+	it("commits the first idle assistant frame immediately and batches frames arriving while it is in flight", async () => {
+		const responseEntryId = "response";
+		const { lane, drive, storage } = await createFixture(assistantEffectPending(responseEntryId));
+		const commit = vi.spyOn(storage, "commit");
+		const commitStarted = deferred();
+		const releaseCommit = deferred();
+		storage.beforeNextCommit = async () => {
+			commitStarted.resolve();
+			await releaseCommit.promise;
+		};
+		const progress = openFrameProgress(lane, drive, responseEntryId);
+		const frames: AssistantMessageFrame[] = [
+			{ type: "text_delta", contentIndex: 0, delta: "a" },
+			{ type: "text_delta", contentIndex: 0, delta: "b" },
+			{ type: "text_delta", contentIndex: 0, delta: "c" },
+		];
+		vi.useFakeTimers();
+		try {
+			progress.write(frames[0]!);
+			await commitStarted.promise;
+			expect(vi.getTimerCount()).toBe(0);
+			progress.write(frames[1]!);
+			progress.write(frames[2]!);
+			releaseCommit.resolve();
+			await progress.drain();
+		} finally {
+			vi.useRealTimers();
+		}
+
+		expect(commit).toHaveBeenCalledTimes(2);
+		expect(commit.mock.calls[0]?.[0]).toHaveLength(1);
+		expect(commit.mock.calls[1]?.[0]).toHaveLength(2);
+		expect(
+			(
+				await lane.session.readList(
+					storedValues.pendingAssistantFrames(operationId, responseEntryId),
+					undefined,
+					BACKGROUND_CONTEXT,
+				)
+			).map(({ value }) => value),
+		).toEqual(frames);
+	});
+
+	it("commits the first tool snapshot immediately and coalesces busy updates to the latest value", async () => {
+		const invocationId = "result";
+		const { lane, drive, storage } = await createFixture({
+			...runScope(),
+			at: "tools",
+			batch: {
+				assistantEntryId: "assistant",
+				configuration,
+				turnId: "turn",
+				calls: [{ status: "effect_pending", sourceIndex: 0, resultEntryId: invocationId, replay: "safe" }],
+			},
+		} satisfies OperationState);
+		const commit = vi.spyOn(storage, "commit");
+		const commitStarted = deferred();
+		const releaseCommit = deferred();
+		storage.beforeNextCommit = async () => {
+			commitStarted.resolve();
+			await releaseCommit.promise;
+		};
+		const progress = openToolProgress(lane, drive, "turn", 0, invocationId);
+		vi.useFakeTimers();
+		try {
+			progress.write({ content: [{ type: "text", text: "first" }], details: {} });
+			await commitStarted.promise;
+			expect(vi.getTimerCount()).toBe(0);
+			progress.write({ content: [{ type: "text", text: "second" }], details: {} });
+			progress.write({ content: [{ type: "text", text: "latest" }], details: {} });
+			releaseCommit.resolve();
+			await progress.drain();
+		} finally {
+			vi.useRealTimers();
+		}
+
+		expect(commit).toHaveBeenCalledTimes(2);
+		expect(commit.mock.calls[0]?.[0]).toHaveLength(1);
+		expect(commit.mock.calls[1]?.[0]).toHaveLength(1);
+		expect(
+			(await lane.session.getValue(storedValues.pendingToolOutput(operationId, invocationId), BACKGROUND_CONTEXT))
+				?.value.content,
+		).toEqual([{ type: "text", text: "latest" }]);
+	});
+
+	it("caps each batch behind a slow commit with a forced flush", async () => {
+		const responseEntryId = "response";
+		const { lane, drive, storage } = await createFixture(assistantEffectPending(responseEntryId));
+		const commit = vi.spyOn(storage, "commit");
+		const commitStarted = deferred();
+		const releaseCommit = deferred();
+		storage.beforeNextCommit = async () => {
+			commitStarted.resolve();
+			await releaseCommit.promise;
+		};
+		const progress = openFrameProgress(lane, drive, responseEntryId);
+		progress.write({ type: "text_delta", contentIndex: 0, delta: "first" });
+		await commitStarted.promise;
+		for (let index = 0; index < 1_000; index++) {
+			progress.write({ type: "text_delta", contentIndex: 0, delta: `d${index}` });
+		}
+		releaseCommit.resolve();
+		await progress.drain();
+
+		expect(commit.mock.calls.length).toBeGreaterThanOrEqual(2);
+		const committedFrames = commit.mock.calls.flatMap(([writes]) =>
+			writes.map((write) => (write as { value?: unknown }).value),
+		);
+		expect(committedFrames).toHaveLength(1_001);
+		expect(committedFrames[0]).toMatchObject({ delta: "first" });
+		expect(committedFrames.at(-1)).toMatchObject({ delta: "d999" });
+	});
+
+	it("flushes buffered frames on the explicitly configured window", async () => {
+		const responseEntryId = "response";
+		const { lane, drive } = await createFixture(
+			assistantEffectPending(responseEntryId),
+			undefined,
+			{ assistantProgressCommitIntervalMs: 100 },
+		);
+		const progress = openFrameProgress(lane, drive, responseEntryId);
+		vi.useFakeTimers();
+		try {
+			progress.write({ type: "text_delta", contentIndex: 0, delta: "later" });
+			expect(vi.getTimerCount()).toBe(1);
+			expect(
+				await lane.session.readList(
+					storedValues.pendingAssistantFrames(operationId, responseEntryId),
+					undefined,
+					BACKGROUND_CONTEXT,
+				),
+			).toEqual([]);
+			await vi.advanceTimersByTimeAsync(100);
+			await progress.drain();
+		} finally {
+			vi.useRealTimers();
+		}
+		expect(
+			(
+				await lane.session.readList(
+					storedValues.pendingAssistantFrames(operationId, responseEntryId),
+					undefined,
+					BACKGROUND_CONTEXT,
+				)
+			).map(({ value }) => value),
+		).toEqual([{ type: "text_delta", contentIndex: 0, delta: "later" }]);
+	});
+
+	it("drains a frame written during an in-flight windowed drain commit without waiting for the timer", async () => {
+		const responseEntryId = "response";
+		const { lane, drive, storage } = await createFixture(
+			assistantEffectPending(responseEntryId),
+			undefined,
+			{ assistantProgressCommitIntervalMs: 100 },
+		);
+		const commit = vi.spyOn(storage, "commit");
+		const commitStarted = deferred();
+		const releaseCommit = deferred();
+		storage.beforeNextCommit = async () => {
+			commitStarted.resolve();
+			await releaseCommit.promise;
+		};
+		const progress = openFrameProgress(lane, drive, responseEntryId);
+		const frames: AssistantMessageFrame[] = [
+			{ type: "text_delta", contentIndex: 0, delta: "a" },
+			{ type: "text_delta", contentIndex: 0, delta: "b" },
+		];
+		vi.useFakeTimers();
+		try {
+			progress.write(frames[0]!);
+			const drained = progress.drain();
+			await commitStarted.promise;
+			progress.write(frames[1]!);
+			releaseCommit.resolve();
+			await drained;
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+
+		expect(commit).toHaveBeenCalledTimes(2);
+		expect(
+			(
+				await lane.session.readList(
+					storedValues.pendingAssistantFrames(operationId, responseEntryId),
+					undefined,
+					BACKGROUND_CONTEXT,
+				)
+			).map(({ value }) => value),
+		).toEqual(frames);
+	});
+
+	it("keeps at most one windowed commit in flight and coalesces busy frames into the next window", async () => {
+		const responseEntryId = "response";
+		const { lane, drive, storage } = await createFixture(
+			assistantEffectPending(responseEntryId),
+			undefined,
+			{ assistantProgressCommitIntervalMs: 100 },
+		);
+		const commit = vi.spyOn(storage, "commit");
+		const commitStarted = deferred();
+		const releaseCommit = deferred();
+		storage.beforeNextCommit = async () => {
+			commitStarted.resolve();
+			await releaseCommit.promise;
+		};
+		const progress = openFrameProgress(lane, drive, responseEntryId);
+		const frames: AssistantMessageFrame[] = [
+			{ type: "text_delta", contentIndex: 0, delta: "a" },
+			{ type: "text_delta", contentIndex: 0, delta: "b" },
+			{ type: "text_delta", contentIndex: 0, delta: "c" },
+			{ type: "text_delta", contentIndex: 0, delta: "d" },
+		];
+		vi.useFakeTimers();
+		try {
+			progress.write(frames[0]!);
+			await vi.advanceTimersByTimeAsync(100);
+			await commitStarted.promise;
+			expect(commit).toHaveBeenCalledTimes(1);
+
+			await vi.advanceTimersByTimeAsync(50);
+			progress.write(frames[1]!);
+			await vi.advanceTimersByTimeAsync(100);
+			progress.write(frames[2]!);
+			await vi.advanceTimersByTimeAsync(100);
+			progress.write(frames[3]!);
+			await vi.advanceTimersByTimeAsync(100);
+			expect(commit).toHaveBeenCalledTimes(1);
+			expect(vi.getTimerCount()).toBe(0);
+
+			releaseCommit.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(commit).toHaveBeenCalledTimes(1);
+
+			await vi.advanceTimersByTimeAsync(100);
+			await progress.drain();
+		} finally {
+			vi.useRealTimers();
+		}
+
+		expect(commit).toHaveBeenCalledTimes(2);
+		expect(commit.mock.calls[0]?.[0]).toHaveLength(1);
+		expect(commit.mock.calls[1]?.[0]).toHaveLength(3);
+		expect(
+			(
+				await lane.session.readList(
+					storedValues.pendingAssistantFrames(operationId, responseEntryId),
+					undefined,
+					BACKGROUND_CONTEXT,
+				)
+			).map(({ value }) => value),
+		).toEqual(frames);
+	});
+
+	it("clears pending timer and frames when a windowed commit fails", async () => {
+		const responseEntryId = "response";
+		const { lane, drive, storage } = await createFixture(
+			assistantEffectPending(responseEntryId),
+			undefined,
+			{ assistantProgressCommitIntervalMs: 100 },
+		);
+		const failure = new Error("windowed commit failed");
+		storage.failure = failure;
+		const progress = openFrameProgress(lane, drive, responseEntryId);
+		vi.useFakeTimers();
+		try {
+			progress.write({ type: "text_delta", contentIndex: 0, delta: "a" });
+			await vi.advanceTimersByTimeAsync(100);
+			progress.write({ type: "text_delta", contentIndex: 0, delta: "b" });
+			await expect(progress.drain()).rejects.toBe(failure);
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("retains the rejecting write promise so drain propagates commit failure", async () => {

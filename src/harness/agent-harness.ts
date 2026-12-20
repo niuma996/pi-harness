@@ -561,6 +561,21 @@ export interface AgentHarnessOptions<TContext extends object | undefined = objec
 	toolExecution?: "sequential" | "parallel";
 	toProviderMessages?: (messages: AgentMessage[], context: Context) => Message[] | Promise<Message[]>;
 	entryProjectors?: Record<string, EntryProjector>;
+	/**
+	 * Optional batching window for streamed assistant-frame progress commits, in milliseconds.
+	 * Defaults to 0: idle frames commit immediately, and frames arriving while a commit is in
+	 * flight batch into the next commit as soon as the previous one completes. Values above 0
+	 * defer every frame commit — including the first — behind a fixed, non-resetting trailing
+	 * window (later frames join without extending the deadline). At most one commit is kept in
+	 * flight unless the per-batch cap forces a flush; frames arriving while a commit is in flight
+	 * stay buffered until it settles before scheduling the next window. While frames are buffered
+	 * before flush, `lane.watch()` initial snapshots (`streamingMessage`) may temporarily lag live
+	 * `message_update` events by up to one window until the next update or flush, and an ungraceful
+	 * exit that skips seal/drain may lose up to one window of uncommitted frames. Tool progress is
+	 * never windowed: the first snapshot commits immediately and busy-period updates coalesce to
+	 * the latest one.
+	 */
+	assistantProgressCommitIntervalMs?: number;
 }
 
 export interface AgentLane {
