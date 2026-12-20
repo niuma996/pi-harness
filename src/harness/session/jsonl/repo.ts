@@ -49,6 +49,7 @@ export class JsonlSessionRepo
 	private readonly fileSystem: FileSystem;
 	private readonly sessionsRootInput: string;
 	private readonly now: () => number;
+	private readonly fsync: boolean;
 	private readonly openSessions = new Map<string, JsonlStorage>();
 	private readonly pendingCreates = new Set<string>();
 	private closed = false;
@@ -58,6 +59,7 @@ export class JsonlSessionRepo
 		this.fileSystem = options.fileSystem;
 		this.sessionsRootInput = options.sessionsRoot;
 		this.now = options.now ?? Date.now;
+		this.fsync = options.fsync === true;
 	}
 
 	async create(options: JsonlSessionCreateOptions, context: Context): Promise<Session<JsonlSessionMetadata>> {
@@ -80,7 +82,12 @@ export class JsonlSessionRepo
 				cwd,
 				...(options.parentSessionId === undefined ? {} : { parentSessionId: options.parentSessionId }),
 			};
-			storage = await JsonlStorage.create({ fileSystem: this.fileSystem, path, now: this.now }, header, [], context);
+			storage = await JsonlStorage.create(
+				{ fileSystem: this.fileSystem, path, now: this.now, fsync: this.fsync },
+				header,
+				[],
+				context,
+			);
 			const info = fileValue(await this.fileSystem.fileInfo(path, context), `Failed to read session ${path}`);
 			return this.publishOpenSession(metadataFromHeader(header, path, info.mtimeMs), storage, key);
 		} catch (error) {
@@ -180,10 +187,14 @@ export class JsonlSessionRepo
 					destinationPath: path,
 					destinationHeader: header,
 					fork: options,
+					fsync: this.fsync,
 				},
 				context,
 			);
-			storage = await JsonlStorage.open({ fileSystem: this.fileSystem, path, now: this.now }, context);
+			storage = await JsonlStorage.open(
+				{ fileSystem: this.fileSystem, path, now: this.now, fsync: this.fsync },
+				context,
+			);
 			const info = fileValue(await this.fileSystem.fileInfo(path, context), `Failed to read session ${path}`);
 			return this.publishOpenSession(metadataFromHeader(header, path, info.mtimeMs), storage, destinationKey);
 		} catch (error) {
@@ -360,6 +371,7 @@ export class JsonlSessionRepo
 				fileSystem: this.fileSystem,
 				path: metadata.path,
 				now: this.now,
+				fsync: this.fsync,
 			},
 			context,
 		);

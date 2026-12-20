@@ -63,6 +63,18 @@ describe("TextLineReader", () => {
 		]);
 	});
 
+	it("reads a very long line spanning many 64 KiB chunks without losing following lines", async () => {
+		const longLine = "x".repeat(1_000_000);
+		const reader = await openReader(`${longLine}\nshort\ntail`);
+		const lines = await readLines(reader);
+		expect(lines).toHaveLength(3);
+		expect(lines[0]?.terminated).toBe(true);
+		expect(lines[0]?.text.length).toBe(1_000_000);
+		expect(lines[0]?.text).toBe(longLine);
+		expect(lines[1]).toEqual({ text: "short", terminated: true });
+		expect(lines[2]).toEqual({ text: "tail", terminated: false });
+	});
+
 	it("replaces malformed and incomplete UTF-8", async () => {
 		const reader = await openReader(new Uint8Array([0xff, 0x0a, 0xe2, 0x82]));
 		expect(await readLines(reader)).toEqual([

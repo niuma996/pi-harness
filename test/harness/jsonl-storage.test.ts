@@ -1,10 +1,15 @@
-import { describe, expect, it } from "vitest";
-import { BACKGROUND_CONTEXT } from "../../src/harness/context.ts";
+import { describe, expect, it, vi } from "vitest";
+import { BACKGROUND_CONTEXT, withAbortSignal } from "../../src/harness/context.ts";
 import { NodeExecutionEnv } from "../../src/harness/env/nodejs.ts";
 import * as sessionWrites from "../../src/harness/session/commit.ts";
-import { JSONL_FORMAT_VERSION, JsonlStorage, type JsonlStorageHeader } from "../../src/harness/session/jsonl/index.ts";
+import {
+	JSONL_FORMAT_VERSION,
+	JsonlStorage,
+	type JsonlStorageHeader,
+	JsonlStoragePoisonedError,
+} from "../../src/harness/session/jsonl/index.ts";
 import * as storedValues from "../../src/harness/session/values.ts";
-import { getOrThrow } from "../../src/harness/types.ts";
+import { err, FileError, getOrThrow, ok } from "../../src/harness/types.ts";
 import { createTempDir } from "./session-test-utils.ts";
 
 const NOW = 1_700_000_000_000;
@@ -238,11 +243,168 @@ describe("JsonlStorage torn tail", () => {
 		expect(getOrThrow(await fileSystem.readTextFile("session.jsonl", BACKGROUND_CONTEXT))).toBe(corrupted);
 	});
 
+	it("opens and repairs without reading the whole file into memory", async () => {
+		const { fileSystem, options, prefix } = await seed();
+		await fileSystem.appendFile(
+			"session.jsonl",
+			JSON.stringify({ kind: "value", op: "set", seq: 2, namespace: "test.torn", key: "", value: true }).slice(0, -4),
+			BACKGROUND_CONTEXT,
+		);
+		const readTextFile = vi
+			.spyOn(fileSystem, "readTextFile")
+			.mockResolvedValue(err(new FileError("unknown", "full read is not allowed", "session.jsonl")));
+
+		const reopened = await JsonlStorage.open(options, BACKGROUND_CONTEXT);
+		expect((await reopened.getEntries(["kept"], BACKGROUND_CONTEXT)).get("kept")?.id).toBe("kept");
+		expect(readTextFile).not.toHaveBeenCalled();
+		readTextFile.mockRestore();
+		expect(getOrThrow(await fileSystem.readTextFile("session.jsonl", BACKGROUND_CONTEXT))).toBe(prefix);
+		await reopened.close(BACKGROUND_CONTEXT);
+	});
+
+	it("closes all source readers before renaming the repaired file", async () => {
+		const { fileSystem, options, prefix } = await seed();
+		await fileSystem.appendFile(
+			"session.jsonl",
+			'{"kind":"value","op":"set","seq":2,"namespace":"test.torn"',
+			BACKGROUND_CONTEXT,
+		);
+
+		let openReaders = 0;
+		const openAtRename: number[] = [];
+		const originalOpen = fileSystem.openTextLineReader.bind(fileSystem);
+		vi.spyOn(fileSystem, "openTextLineReader").mockImplementation(async (path, context) => {
+			const opened = await originalOpen(path, context);
+			if (!opened.ok) return opened;
+			openReaders++;
+			const reader = opened.value;
+			let closed = false;
+			return ok({
+				readLine: (readContext) => reader.readLine(readContext),
+				close: async (closeContext) => {
+					if (closed) return;
+					closed = true;
+					openReaders--;
+					await reader.close(closeContext);
+				},
+			});
+		});
+		const originalRename = fileSystem.renameFile.bind(fileSystem);
+		vi.spyOn(fileSystem, "renameFile").mockImplementation(async (sourcePath, destinationPath, renameContext) => {
+			openAtRename.push(openReaders);
+			return originalRename(sourcePath, destinationPath, renameContext);
+		});
+
+		const reopened = await JsonlStorage.open(options, BACKGROUND_CONTEXT);
+		expect(openAtRename).toEqual([0]);
+		expect(openReaders).toBe(0);
+		expect(getOrThrow(await fileSystem.readTextFile("session.jsonl", BACKGROUND_CONTEXT))).toBe(prefix);
+		await reopened.close(BACKGROUND_CONTEXT);
+	});
+
+	it("chunks torn-tail repair writes across many lines while preserving all complete lines", async () => {
+		const { fileSystem, options } = await seed();
+		const storage = await JsonlStorage.open(options, BACKGROUND_CONTEXT);
+		for (let index = 1; index <= 100; index++) {
+			await storage.commit(
+				[storedValues.setValue(storedValues.sessionName, `line-${index}`)],
+				BACKGROUND_CONTEXT,
+			);
+		}
+		await storage.close(BACKGROUND_CONTEXT);
+
+		const prefix = getOrThrow(await fileSystem.readTextFile("session.jsonl", BACKGROUND_CONTEXT));
+		await fileSystem.appendFile(
+			"session.jsonl",
+			'{"kind":"value","op":"set","seq":999,"namespace":"test.torn"',
+			BACKGROUND_CONTEXT,
+		);
+		const appendFile = vi.spyOn(fileSystem, "appendFile");
+
+		const reopened = await JsonlStorage.open(options, BACKGROUND_CONTEXT);
+		expect(appendFile).toHaveBeenCalledTimes(1);
+		expect((await reopened.getValue(storedValues.sessionName, BACKGROUND_CONTEXT))?.value).toBe("line-100");
+		expect(getOrThrow(await fileSystem.readTextFile("session.jsonl", BACKGROUND_CONTEXT))).toBe(prefix);
+		await reopened.close(BACKGROUND_CONTEXT);
+	});
+
 	it("rejects an unterminated header", async () => {
 		const fileSystem = new NodeExecutionEnv({ cwd: createTempDir() });
 		const options = { fileSystem, path: "session.jsonl", now: () => NOW };
 		await fileSystem.writeFile("session.jsonl", JSON.stringify(header("torn")).slice(0, -4), BACKGROUND_CONTEXT);
 
 		await expect(JsonlStorage.open(options, BACKGROUND_CONTEXT)).rejects.toThrow(/missing header/);
+	});
+});
+describe("JsonlStorage durability and poisoning", () => {
+	it("rejects further operations after an uncertain append and recovers on reopen", async () => {
+		const fileSystem = new NodeExecutionEnv({ cwd: createTempDir() });
+		const options = { fileSystem, path: "poison.jsonl", now: () => NOW };
+		const storage = await JsonlStorage.create(options, header("poison"), [], BACKGROUND_CONTEXT);
+		const first = await storage.commit([storedValues.setValue(storedValues.sessionName, "before")], BACKGROUND_CONTEXT);
+		expect(first.firstSeq).toBe(1);
+
+		const originalAppend = fileSystem.appendFile.bind(fileSystem);
+		vi.spyOn(fileSystem, "appendFile").mockImplementationOnce(async (path, content, context) => {
+			await originalAppend(path, String(content).slice(0, 12), context);
+			return err(new FileError("unknown", "injected append failure", path));
+		});
+
+		await expect(
+			storage.commit([storedValues.setValue(storedValues.sessionName, "lost")], BACKGROUND_CONTEXT),
+		).rejects.toThrow(/injected append failure/);
+		await expect(
+			storage.commit([storedValues.setValue(storedValues.sessionName, "after")], BACKGROUND_CONTEXT),
+		).rejects.toBeInstanceOf(JsonlStoragePoisonedError);
+		await expect(storage.getValue(storedValues.sessionName, BACKGROUND_CONTEXT)).rejects.toBeInstanceOf(
+			JsonlStoragePoisonedError,
+		);
+		await storage.close(BACKGROUND_CONTEXT);
+
+		const reopened = await JsonlStorage.open(options, BACKGROUND_CONTEXT);
+		expect((await reopened.getValue(storedValues.sessionName, BACKGROUND_CONTEXT))?.value).toBe("before");
+		const next = await reopened.commit([storedValues.setValue(storedValues.sessionName, "recovered")], BACKGROUND_CONTEXT);
+		expect(next.firstSeq).toBe(2);
+		expect((await reopened.getValue(storedValues.sessionName, BACKGROUND_CONTEXT))?.value).toBe("recovered");
+		await reopened.close(BACKGROUND_CONTEXT);
+	});
+
+	it("rejects a pre-aborted commit without poisoning storage", async () => {
+		const fileSystem = new NodeExecutionEnv({ cwd: createTempDir() });
+		const options = { fileSystem, path: "abort.jsonl", now: () => NOW };
+		const storage = await JsonlStorage.create(options, header("abort"), [], BACKGROUND_CONTEXT);
+		const first = await storage.commit([storedValues.setValue(storedValues.sessionName, "before")], BACKGROUND_CONTEXT);
+		expect(first.firstSeq).toBe(1);
+
+		const controller = new AbortController();
+		controller.abort();
+		const abortedContext = withAbortSignal(controller.signal, BACKGROUND_CONTEXT);
+		await expect(
+			storage.commit([storedValues.setValue(storedValues.sessionName, "aborted")], abortedContext),
+		).rejects.toThrow(/aborted/);
+		expect((await storage.getValue(storedValues.sessionName, BACKGROUND_CONTEXT))?.value).toBe("before");
+
+		const next = await storage.commit([storedValues.setValue(storedValues.sessionName, "after")], BACKGROUND_CONTEXT);
+		expect(next.firstSeq).toBe(2);
+		expect((await storage.getValue(storedValues.sessionName, BACKGROUND_CONTEXT))?.value).toBe("after");
+		await storage.close(BACKGROUND_CONTEXT);
+	});
+
+	it("flushes files and directories when fsync is enabled", async () => {
+		const fileSystem = new NodeExecutionEnv({ cwd: createTempDir() });
+		const flushFile = vi.spyOn(fileSystem, "flushFile");
+		const flushDir = vi.spyOn(fileSystem, "flushDir");
+		const options = { fileSystem, path: "fsync.jsonl", now: () => NOW, fsync: true };
+		const storage = await JsonlStorage.create(options, header("fsync"), [], BACKGROUND_CONTEXT);
+		expect(flushFile).toHaveBeenCalled();
+		expect(flushDir).toHaveBeenCalled();
+		flushFile.mockClear();
+		flushDir.mockClear();
+
+		await storage.commit([storedValues.setValue(storedValues.sessionName, "value")], BACKGROUND_CONTEXT);
+		expect(flushFile).toHaveBeenCalledTimes(1);
+		expect(flushFile.mock.calls[0]?.[0]).toBe("fsync.jsonl");
+		expect(flushDir).not.toHaveBeenCalled();
+		await storage.close(BACKGROUND_CONTEXT);
 	});
 });

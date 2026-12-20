@@ -1,9 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT, type Context } from "../../src/harness/context.ts";
 import { NodeExecutionEnv } from "../../src/harness/env/nodejs.ts";
+import { JsonlStoragePoisonedError } from "../../src/harness/session/index.ts";
 import { JSONL_STORAGE_VERSION, JsonlSessionRepo } from "../../src/harness/session/jsonl/index.ts";
 import { sessionName, setValue } from "../../src/harness/session/values.ts";
-import { getOrThrow } from "../../src/harness/types.ts";
+import { err, FileError, getOrThrow } from "../../src/harness/types.ts";
 import { createTempDir } from "./session-test-utils.ts";
 
 const NOW = 1_700_000_000_000;
@@ -194,6 +195,35 @@ describe("JsonlSessionRepo cwd-scoped lifecycle", () => {
 			repo.open(second.metadata, BACKGROUND_CONTEXT),
 		]);
 		await Promise.all(reopened.map((session) => session.close(BACKGROUND_CONTEXT)));
+		await repo.close(BACKGROUND_CONTEXT);
+	});
+
+	it("recovers from a poisoned session after close and reopen", async () => {
+		const fileSystem = new NodeExecutionEnv({ cwd: createTempDir() });
+		const repo = new JsonlSessionRepo({ fileSystem, sessionsRoot: "sessions", now: () => NOW });
+		const session = await repo.create({ id: "poisoned", cwd: "/workspace" }, BACKGROUND_CONTEXT);
+		const metadata = session.metadata;
+		await session.mutate((mutator) => mutator.commit([setValue(sessionName, "before")], BACKGROUND_CONTEXT), BACKGROUND_CONTEXT);
+
+		const originalAppend = fileSystem.appendFile.bind(fileSystem);
+		vi.spyOn(fileSystem, "appendFile").mockImplementationOnce(async (path, content, context) => {
+			await originalAppend(path, String(content).slice(0, 12), context);
+			return err(new FileError("unknown", "injected append failure", path));
+		});
+
+		await expect(
+			session.mutate((mutator) => mutator.commit([setValue(sessionName, "lost")], BACKGROUND_CONTEXT), BACKGROUND_CONTEXT),
+		).rejects.toThrow(/injected append failure/);
+		await expect(
+			session.mutate((mutator) => mutator.commit([setValue(sessionName, "after")], BACKGROUND_CONTEXT), BACKGROUND_CONTEXT),
+		).rejects.toBeInstanceOf(JsonlStoragePoisonedError);
+
+		await session.close(BACKGROUND_CONTEXT);
+		const reopened = await repo.open(metadata, BACKGROUND_CONTEXT);
+		expect(await reopened.getName(BACKGROUND_CONTEXT)).toBe("before");
+		await reopened.mutate((mutator) => mutator.commit([setValue(sessionName, "recovered")], BACKGROUND_CONTEXT), BACKGROUND_CONTEXT);
+		expect(await reopened.getName(BACKGROUND_CONTEXT)).toBe("recovered");
+		await reopened.close(BACKGROUND_CONTEXT);
 		await repo.close(BACKGROUND_CONTEXT);
 	});
 });

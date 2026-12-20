@@ -21,6 +21,8 @@ export interface JsonlStorageOptions {
 	fileSystem: FileSystem;
 	path: string;
 	now?: () => number;
+	/** Flush appended bytes and newly published files with the filesystem's optional flush capabilities. */
+	fsync?: boolean;
 }
 
 export interface JsonlSessionMetadata extends SessionMetadata {
@@ -42,4 +44,6 @@ export interface JsonlSessionRepoOptions {
 	fileSystem: FileSystem;
 	sessionsRoot: string;
 	now?: () => number;
+	/** Flush newly published files and commits when the filesystem exposes flush capabilities. */
+	fsync?: boolean;
 }

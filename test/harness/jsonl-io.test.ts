@@ -2,9 +2,9 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BACKGROUND_CONTEXT } from "../../src/harness/context.ts";
+import { BACKGROUND_CONTEXT, withAbortSignal } from "../../src/harness/context.ts";
 import { NodeExecutionEnv } from "../../src/harness/env/nodejs.ts";
-import { publishFileAtomically, publishJsonl } from "../../src/harness/session/jsonl/io.ts";
+import { publishFileAtomically, publishJsonl, jsonlPublishPhaseOf } from "../../src/harness/session/jsonl/io.ts";
 import type { JsonlStorageHeader } from "../../src/harness/session/jsonl/types.ts";
 import { sessionName, setValue } from "../../src/harness/session/values.ts";
 import { err, FileError } from "../../src/harness/types.ts";
@@ -73,6 +73,83 @@ describe("atomic file publication", () => {
 			expect(await readFile(path, "utf8")).toBe("retry");
 		},
 	);
+
+	it.each([
+		["writeFile", "prepare"],
+		["appendFile", "prepare"],
+		["renameFile", "rename"],
+		["flushDir", "finalize"],
+	] as const)("tags a %s failure with its publish phase without replacing the thrown error", async (method, phase) => {
+		await writeFile(path, "original");
+		const failure = new FileError("unknown", "injected I/O failure", path);
+		vi.spyOn(fileSystem, method).mockResolvedValueOnce(err(failure));
+
+		let thrown: unknown;
+		try {
+			await publishFileAtomically(
+				fileSystem,
+				path,
+				BACKGROUND_CONTEXT,
+				(append) => append("replacement"),
+				{ fsync: true },
+			);
+		} catch (error) {
+			thrown = error;
+		}
+		expect(thrown).toBeInstanceOf(Error);
+		expect(jsonlPublishPhaseOf(thrown)).toBe(phase);
+	});
+
+	it("cleans up the temp file with BACKGROUND_CONTEXT and tags prepare phase when aborted", async () => {
+		await writeFile(path, "original");
+		const controller = new AbortController();
+		const abortedContext = withAbortSignal(controller.signal, BACKGROUND_CONTEXT);
+
+		let thrown: unknown;
+		try {
+			await publishFileAtomically(fileSystem, path, abortedContext, async (append) => {
+				await append("staged");
+				controller.abort();
+				await append("after-abort");
+			});
+		} catch (error) {
+			thrown = error;
+		}
+		expect(thrown).toBeInstanceOf(Error);
+		expect(jsonlPublishPhaseOf(thrown)).toBe("prepare");
+		expect(await readFile(path, "utf8")).toBe("original");
+		await expect(readFile(`${path}.tmp`)).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	it("runs beforeRename after staging and flushing, and before the rename", async () => {
+		await writeFile(path, "original");
+		const events: string[] = [];
+		vi.spyOn(fileSystem, "flushFile").mockImplementation(async () => {
+			events.push("flushFile");
+			return { ok: true, value: undefined };
+		});
+		const originalRename = fileSystem.renameFile.bind(fileSystem);
+		vi.spyOn(fileSystem, "renameFile").mockImplementation(async (sourcePath, destinationPath, context) => {
+			events.push("renameFile");
+			return originalRename(sourcePath, destinationPath, context);
+		});
+
+		await publishFileAtomically(
+			fileSystem,
+			path,
+			BACKGROUND_CONTEXT,
+			(append) => append("replacement"),
+			{ fsync: true },
+			{
+				beforeRename: async () => {
+					events.push("beforeRename");
+					expect(await readFile(`${path}.tmp`, "utf8")).toBe("replacement");
+				},
+			},
+		);
+
+		expect(events).toEqual(["flushFile", "beforeRename", "renameFile"]);
+	});
 });
 
 describe("JSONL publication", () => {

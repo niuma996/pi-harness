@@ -1,5 +1,5 @@
 import type { Usage } from "@earendil-works/pi-ai";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT, type Context } from "../../src/harness/context.ts";
 import { NodeExecutionEnv } from "../../src/harness/env/nodejs.ts";
 import {
@@ -8,6 +8,7 @@ import {
 	type JsonlSessionMetadata,
 	JsonlSessionRepo,
 	JsonlStorage,
+	JsonlStoragePoisonedError,
 } from "../../src/harness/session/jsonl/index.ts";
 import type { Entry, Session } from "../../src/harness/session/types.ts";
 import * as storedValues from "../../src/harness/session/values.ts";
@@ -667,7 +668,73 @@ describe("JSONL v3 migration", () => {
 			await reopened.close(BACKGROUND_CONTEXT);
 		});
 
-		it("leaves the v3 source and live state unchanged when atomic publication fails", async () => {
+		it("keeps live legacy v3 state retryable when the upgrade fails before the rename", async () => {
+			const { path } = await writeUsageFixture();
+			const options = { fileSystem, path, now: () => NOW, fsync: true };
+			const storage = await JsonlStorage.open(options, BACKGROUND_CONTEXT);
+			const flushFile = vi
+				.spyOn(fileSystem, "flushFile")
+				.mockImplementationOnce(async (tempPath) => err(new FileError("unknown", "injected temp flush failure", tempPath)));
+
+			await expect(
+				storage.commit([storedValues.setValue(storedValues.sessionName, "Converted session")], BACKGROUND_CONTEXT),
+			).rejects.toThrow(/injected temp flush failure/);
+			flushFile.mockRestore();
+			expect(getOrThrow(await fileSystem.exists(`${path}.tmp`, BACKGROUND_CONTEXT))).toBe(false);
+
+			// Prepare-phase failure left the v3 file untouched: live storage stays usable without reopening.
+			expect(storage.isLegacyV3()).toBe(true);
+			const committed = await storage.commit(
+				[storedValues.setValue(storedValues.sessionName, "Converted session")],
+				BACKGROUND_CONTEXT,
+			);
+			expect(committed.seqs).toHaveLength(1);
+			expect(storage.isLegacyV3()).toBe(false);
+			expect((await storage.getValue(storedValues.sessionName, BACKGROUND_CONTEXT))?.value).toBe(
+				"Converted session",
+			);
+			await storage.close(BACKGROUND_CONTEXT);
+		});
+
+		it("poisons live state and leaves the converted file on disk when the directory flush fails after the rename", async () => {
+			const { path } = await writeUsageFixture();
+			const options = { fileSystem, path, now: () => NOW, fsync: true };
+			const storage = await JsonlStorage.open(options, BACKGROUND_CONTEXT);
+			const flushDir = vi
+				.spyOn(fileSystem, "flushDir")
+				.mockImplementationOnce(async (dirPath) =>
+					err(new FileError("unknown", "injected directory flush failure", dirPath)),
+				);
+
+			await expect(
+				storage.commit([storedValues.setValue(storedValues.sessionName, "Converted session")], BACKGROUND_CONTEXT),
+			).rejects.toThrow(/injected directory flush failure/);
+			flushDir.mockRestore();
+
+			// The rename already replaced the v3 file: live storage must refuse further use until reopened.
+			await expect(storage.getStats(BACKGROUND_CONTEXT)).rejects.toBeInstanceOf(JsonlStoragePoisonedError);
+			await expect(
+				storage.commit([storedValues.setValue(storedValues.sessionName, "Later")], BACKGROUND_CONTEXT),
+			).rejects.toBeInstanceOf(JsonlStoragePoisonedError);
+			const firstLine = getOrThrow(await fileSystem.readTextFile(path, BACKGROUND_CONTEXT)).split("\n", 1)[0];
+			expect(JSON.parse(firstLine!)).toMatchObject({ v: JSONL_FORMAT_VERSION, id: "legacy" });
+			await storage.close(BACKGROUND_CONTEXT);
+
+			const reopened = await JsonlStorage.open(options, BACKGROUND_CONTEXT);
+			expect(reopened.isLegacyV3()).toBe(false);
+			expect((await reopened.getValue(storedValues.sessionName, BACKGROUND_CONTEXT))?.value).toBe(
+				"Converted session",
+			);
+			const next = await reopened.commit(
+				[storedValues.setValue(storedValues.sessionName, "Recovered")],
+				BACKGROUND_CONTEXT,
+			);
+			expect(next.firstSeq).toBe(5);
+			expect((await reopened.getValue(storedValues.sessionName, BACKGROUND_CONTEXT))?.value).toBe("Recovered");
+			await reopened.close(BACKGROUND_CONTEXT);
+		});
+
+		it("poisons live state while leaving the v3 source unchanged when publication fails at the rename, and recovers on reopen", async () => {
 			const { path, content } = await writeUsageFixture();
 			const options = { fileSystem, path, now: () => NOW };
 			const storage = await JsonlStorage.open(options, BACKGROUND_CONTEXT);
@@ -687,33 +754,47 @@ describe("JSONL v3 migration", () => {
 			fileSystem.failRename = false;
 
 			expect(getOrThrow(await fileSystem.readTextFile(path, BACKGROUND_CONTEXT))).toBe(content);
-			expect(await storage.scanEntries({ order: "asc" }, BACKGROUND_CONTEXT)).toEqual(entriesBefore);
-			expect(await storage.getValue(storedValues.branchTip("main"), BACKGROUND_CONTEXT)).toEqual(leafBefore);
-			expect(await storage.getValue(storedValues.laneState("main"), BACKGROUND_CONTEXT)).toEqual(laneStateBefore);
-			expect(await storage.getValue(storedValues.sessionName, BACKGROUND_CONTEXT)).toEqual(nameBefore);
-			expect(await storage.getStats(BACKGROUND_CONTEXT)).toEqual(statsBefore);
-			expect(await storage.scanUsage({ order: "asc" }, BACKGROUND_CONTEXT)).toEqual(usageBefore);
+			expect(getOrThrow(await fileSystem.exists(`${path}.tmp`, BACKGROUND_CONTEXT))).toBe(false);
+			await expect(storage.scanEntries({ order: "asc" }, BACKGROUND_CONTEXT)).rejects.toBeInstanceOf(
+				JsonlStoragePoisonedError,
+			);
+			await expect(storage.getStats(BACKGROUND_CONTEXT)).rejects.toBeInstanceOf(JsonlStoragePoisonedError);
+			await expect(
+				storage.commit([storedValues.setValue(storedValues.sessionName, "Lost")], BACKGROUND_CONTEXT),
+			).rejects.toBeInstanceOf(JsonlStoragePoisonedError);
+			await storage.close(BACKGROUND_CONTEXT);
 
-			const committed = await storage.commit(
+			const reopened = await JsonlStorage.open(options, BACKGROUND_CONTEXT);
+			// Legacy v3 entry IDs are reminted on each source scan; payload and parentage are stable.
+			const entriesAfter = await reopened.scanEntries({ order: "asc" }, BACKGROUND_CONTEXT);
+			expect(entriesAfter.map(({ id: _id, parentId: _parentId, ...entry }) => entry)).toEqual(
+				entriesBefore.map(({ id: _id, parentId: _parentId, ...entry }) => entry),
+			);
+			expect(await reopened.getValue(storedValues.laneState("main"), BACKGROUND_CONTEXT)).toEqual(laneStateBefore);
+			expect(await reopened.getValue(storedValues.sessionName, BACKGROUND_CONTEXT)).toEqual(nameBefore);
+			expect(await reopened.getStats(BACKGROUND_CONTEXT)).toEqual(statsBefore);
+			expect(await reopened.scanUsage({ order: "asc" }, BACKGROUND_CONTEXT)).toEqual(usageBefore);
+
+			const committed = await reopened.commit(
 				[storedValues.setValue(storedValues.sessionName, "Converted session")],
 				BACKGROUND_CONTEXT,
 			);
 
 			expect(committed.firstSeq).toBe(leafBefore.seq + 2);
 			expect(committed.seqs).toEqual([committed.firstSeq]);
-			expect(await storage.getValue(storedValues.sessionName, BACKGROUND_CONTEXT)).toMatchObject({
+			expect(await reopened.getValue(storedValues.sessionName, BACKGROUND_CONTEXT)).toMatchObject({
 				seq: committed.firstSeq,
 				value: "Converted session",
 			});
-			const usageRows = await storage.scanUsage({ order: "asc" }, BACKGROUND_CONTEXT);
+			const usageRows = await reopened.scanUsage({ order: "asc" }, BACKGROUND_CONTEXT);
 			expect(usageRows).toHaveLength(1);
 			expect(usageRows[0]).toMatchObject({
 				usage: importedUsage,
 				adjustment: true,
 				details: { source: "v3-import" },
 			});
-			expect(await storage.getStats(BACKGROUND_CONTEXT)).toEqual(statsBefore);
-			await storage.close(BACKGROUND_CONTEXT);
+			expect(await reopened.getStats(BACKGROUND_CONTEXT)).toEqual(statsBefore);
+			await reopened.close(BACKGROUND_CONTEXT);
 		});
 	});
 

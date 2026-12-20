@@ -40,6 +40,14 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
 const EXIT_STDIO_GRACE_MS = 100;
 const SPILL_HIGH_WATER_MARK = 8 * 1024 * 1024;
+const UNSUPPORTED_DIR_FSYNC_CODES = new Set([
+	"EINVAL",
+	"EBADF",
+	"ENOTSUP",
+	"EOPNOTSUPP",
+	"EROFS",
+	"EPERM",
+]);
 
 type SpillChunk = string | Uint8Array;
 
@@ -377,6 +385,7 @@ class NodeTextLineReader implements TextLineReader {
 	private readonly decoder = new TextDecoder();
 	private readonly chunk = new Uint8Array(64 * 1024);
 	private byteOffset = 0;
+	private pending: string[] = [];
 	private buffered = "";
 	private ended = false;
 	private closed = false;
@@ -395,15 +404,22 @@ class NodeTextLineReader implements TextLineReader {
 			while (true) {
 				const newline = this.buffered.indexOf("\n");
 				if (newline !== -1) {
-					const text = this.buffered.slice(0, newline);
+					const head = this.buffered.slice(0, newline);
 					this.buffered = this.buffered.slice(newline + 1);
+					const text = this.pending.length === 0 ? head : this.pending.join("") + head;
+					this.pending = [];
 					return ok({ text, terminated: true });
 				}
 				if (this.ended) {
-					if (this.buffered.length === 0) return ok(undefined);
-					const text = this.buffered;
+					const text = this.pending.join("") + this.buffered;
+					this.pending = [];
 					this.buffered = "";
+					if (text.length === 0) return ok(undefined);
 					return ok({ text, terminated: false });
+				}
+				if (this.buffered.length > 0) {
+					this.pending.push(this.buffered);
+					this.buffered = "";
 				}
 
 				// Explicit positions allow an aborted read to be retried without skipping bytes.
@@ -412,10 +428,10 @@ class NodeTextLineReader implements TextLineReader {
 				if (afterReadAbort) return afterReadAbort;
 				this.byteOffset += bytesRead;
 				if (bytesRead === 0) {
-					this.buffered += this.decoder.decode();
+					this.buffered = this.decoder.decode();
 					this.ended = true;
 				} else {
-					this.buffered += this.decoder.decode(this.chunk.subarray(0, bytesRead), { stream: true });
+					this.buffered = this.decoder.decode(this.chunk.subarray(0, bytesRead), { stream: true });
 				}
 			}
 		} catch (error) {
@@ -426,6 +442,7 @@ class NodeTextLineReader implements TextLineReader {
 	async close(_context: Context): Promise<void> {
 		if (this.closed) return;
 		this.closed = true;
+		this.pending = [];
 		this.buffered = "";
 		try {
 			await this.file.close();
@@ -789,6 +806,48 @@ export class NodeExecutionEnv implements ExecutionEnv {
 			return afterAppendAbort ?? ok(undefined);
 		} catch (error) {
 			return err(toFileError(error, resolved));
+		}
+	}
+
+	async flushFile(path: string, context: Context): Promise<Result<void, FileError>> {
+		return this.syncPath(path, "r+", context);
+	}
+
+	async flushDir(path: string, context: Context): Promise<Result<void, FileError>> {
+		// FlushFileBuffers cannot flush a directory handle on Windows. Treat directory flush as a
+		// no-op there instead of failing a rename that already succeeded (which would poison storage).
+		if (process.platform === "win32") return ok(undefined);
+		return this.syncPath(path, "r", context, true);
+	}
+
+	private async syncPath(
+		path: string,
+		mode: "r" | "r+",
+		context: Context,
+		ignoreUnsupportedSync = false,
+	): Promise<Result<void, FileError>> {
+		const resolved = resolvePath(this.cwd, path);
+		const signal = context.abortSignal;
+		const aborted = abortResult<void>(signal, resolved);
+		if (aborted) return aborted;
+		let file: Awaited<ReturnType<typeof openFile>> | undefined;
+		try {
+			file = await openFile(resolved, mode);
+			const afterOpenAbort = abortResult<void>(signal, resolved);
+			if (afterOpenAbort) return afterOpenAbort;
+			try {
+				await file.sync();
+			} catch (error) {
+				if (ignoreUnsupportedSync && isNodeError(error) && error.code !== undefined && UNSUPPORTED_DIR_FSYNC_CODES.has(error.code)) {
+					return ok(undefined);
+				}
+				throw error;
+			}
+			return ok(undefined);
+		} catch (error) {
+			return err(toFileError(error, resolved));
+		} finally {
+			await file?.close().catch(() => undefined);
 		}
 	}
 

@@ -296,6 +296,10 @@ export interface FileSystem {
 	writeFile(path: string, content: string | Uint8Array, context: Context): Promise<Result<void, FileError>>;
 	/** Create or append to a file, creating parent directories when supported. */
 	appendFile(path: string, content: string | Uint8Array, context: Context): Promise<Result<void, FileError>>;
+	/** Flush a file's content to durable storage when the backend supports it. */
+	flushFile?(path: string, context: Context): Promise<Result<void, FileError>>;
+	/** Flush a directory's entries to durable storage when the backend supports it. */
+	flushDir?(path: string, context: Context): Promise<Result<void, FileError>>;
 	/** Atomically rename a file, replacing the destination when it exists. Does not copy across filesystems. */
 	renameFile(sourcePath: string, destinationPath: string, context: Context): Promise<Result<void, FileError>>;
 	/** Return metadata for the addressed path without following symlinks. */

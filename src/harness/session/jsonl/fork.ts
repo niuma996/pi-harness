@@ -299,6 +299,7 @@ export async function runJsonlFork(
 		destinationPath: string;
 		destinationHeader: Omit<JsonlStorageHeader, "nextSeq">;
 		fork: ForkOptions;
+		fsync?: boolean;
 	},
 	context: Context,
 ): Promise<void> {
@@ -324,5 +325,6 @@ export async function runJsonlFork(
 				if (projected !== undefined) await append([projected]);
 			}
 		},
+		{ fsync: options.fsync === true },
 	);
 }
