@@ -98,7 +98,7 @@ pi 基础包是 **peer** 依赖，精确固定为经过验证的版本组合：
 }
 ```
 
-0.4.0 版本要求 pi-ai、chord 和 pi-telemetry 为经过验证的 1.10.0，请将三个 peer 保持在同一组版本。
+0.4.1 版本要求 pi-ai、chord 和 pi-telemetry 为经过验证的 1.10.0，请将三个 peer 保持在同一组版本。
 `withTelemetryContext()` 继续接受 recorder 或活动 span；活动 span 可与 chord 的
 `withTelemetry()` 互通。使用 recorder 发起模型调用时，会创建覆盖响应消费阶段的
 `pi.harness.model_request` 父 span。自实现 chord `Context` 的调用方需提供 `telemetry` 属性。

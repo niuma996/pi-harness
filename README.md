@@ -110,7 +110,7 @@ peer versions it declares to receive model, auth and provider fixes. Other versi
 newer patches such as 1.10.1, do not satisfy the exact peer requirements; npm can reject their
 installation with `ERESOLVE`. This deliberately blocks unverified upstream API changes.
 
-Version 0.4.0 requires pi-ai, chord and pi-telemetry 1.10.0. Keep the three peers on the tested 1.10.0 set.
+Version 0.4.1 requires pi-ai, chord and pi-telemetry 1.10.0. Keep the three peers on the tested 1.10.0 set.
 `withTelemetryContext()` still accepts a recorder or an active span. Active spans interoperate
 with chord's `withTelemetry()`; recorder-backed model calls create a scoped
 `pi.harness.model_request` parent that remains open through response consumption.
