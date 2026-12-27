@@ -2,7 +2,7 @@ import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-work
 import { afterEach, describe, expect, it } from "vitest";
 import { AgentHarness, type HarnessEvent, type LaneSnapshot } from "../../../src/harness/agent-harness.ts";
 import { BACKGROUND_CONTEXT } from "../../../src/harness/context.ts";
-import { reduceLaneSnapshot } from "../../../src/harness/runtime/reducer.ts";
+import { reduceLaneSnapshot, reduceSessionSnapshot } from "../../../src/harness/runtime/reducer.ts";
 import { MemoryStorage } from "../../../src/harness/session/memory.ts";
 import { StorageBackedSession } from "../../../src/harness/session/session.ts";
 import type { Session } from "../../../src/harness/session/types.ts";
@@ -291,5 +291,87 @@ describe("lane snapshot reducer", () => {
 			},
 		);
 		expect(reduced).toBe("rebase");
+	});
+});
+
+describe("session snapshot reducer", () => {
+	it("folds multi-lane creation, runs, compaction, navigation, abort, and fault to match resnapshot", async () => {
+		const { harness, faux } = await createFixture();
+		const watch = await harness.watchSession(BACKGROUND_CONTEXT);
+		const events: HarnessEvent[] = [];
+		watch.start((event) => {
+			events.push(event);
+		});
+
+		const snapshot = structuredClone(watch.snapshot);
+		const worker = await harness.lane("worker", BACKGROUND_CONTEXT);
+		faux.setResponses([fauxAssistantMessage("worker reply")]);
+		expect(await worker.prompt("hi", undefined, BACKGROUND_CONTEXT)).toMatchObject({
+			ok: true,
+			value: { kind: "run", status: "completed" },
+		});
+		await settleEvents();
+
+		for (const event of events) reduceSessionSnapshot(snapshot, event);
+		expect(snapshot).toEqual(await watch.resnapshot(BACKGROUND_CONTEXT));
+
+		// Check abort, standalone compaction, navigation, and fault transitions.
+		const synthetic = structuredClone(snapshot);
+		reduceSessionSnapshot(synthetic, {
+			type: "compaction_start",
+			lane: "worker",
+			runId: "c1",
+			reason: "manual",
+			startedAt: 10,
+		});
+		expect(synthetic.lanes.find((l) => l.name === "worker")?.operation).toEqual({
+			id: "c1",
+			kind: "compaction",
+			startedAt: 10,
+			status: "open",
+		});
+		reduceSessionSnapshot(synthetic, {
+			type: "operation_abort",
+			lane: "worker",
+			operationId: "c1",
+			steer: [],
+			followUp: [],
+		});
+		expect(synthetic.lanes.find((l) => l.name === "worker")?.operation?.status).toBe("aborting");
+		reduceSessionSnapshot(synthetic, {
+			type: "compaction_end",
+			lane: "worker",
+			runId: "c1",
+			reason: "manual",
+			status: "aborted",
+			endedAt: 20,
+		});
+		expect(synthetic.lanes.find((l) => l.name === "worker")?.operation).toBeNull();
+
+		reduceSessionSnapshot(synthetic, {
+			type: "navigation_start",
+			lane: "worker",
+			runId: "n1",
+			targetId: null,
+			startedAt: 30,
+		});
+		reduceSessionSnapshot(synthetic, {
+			type: "navigation_end",
+			lane: "worker",
+			runId: "n1",
+			status: "completed",
+			fromTipId: "prev",
+			tipId: null,
+			endedAt: 40,
+		});
+		expect(synthetic.lanes.find((l) => l.name === "worker")).toEqual({
+			name: "worker",
+			tipId: null,
+			operation: null,
+		});
+
+		reduceSessionSnapshot(synthetic, { type: "fault", code: "harness_fault", message: "boom" });
+		expect(synthetic.faulted).toBe(true);
+		watch.unsubscribe();
 	});
 });

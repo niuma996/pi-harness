@@ -5,7 +5,16 @@ import type { BranchPreparation } from "../compaction/branch-summarization.ts";
 import type { CompactionPreparation, CompactionSettings } from "../compaction/compaction.ts";
 import type { Context } from "../context.ts";
 import type { AgentHarnessStreamOptions } from "../types.ts";
-import type { ListElement, ListReadOptions, ListWrite, StoredValue, Value, ValueList, ValueWrite } from "./values.ts";
+import type {
+	ListElement,
+	ListReadOptions,
+	ListWrite,
+	StoredValue,
+	Value,
+	ValueList,
+	ValueSetWrite,
+	ValueWrite,
+} from "./values.ts";
 
 export type { JsonValue } from "@earendil-works/chord/json";
 
@@ -79,7 +88,7 @@ export interface OperationMeta {
 	startedAt: number;
 	intent:
 		| { kind: "run"; promptEntryIds: string[] }
-		| { kind: "compaction"; customInstructions?: string }
+		| { kind: "compaction"; customInstructions?: string; keepRecentTokens?: number }
 		| {
 				kind: "navigation";
 				targetId: string | null;
@@ -111,6 +120,13 @@ export interface OperationResultRecord {
 	kind: OperationMeta["intent"]["kind"];
 	status: TerminalStatus;
 	queuePreserved?: true;
+	/**
+	 * Set only when `maxTurns` prevented another turn that would otherwise have started
+	 * (pending tools, queued steer/followUp, or a `before_run_end` follow-up). Natural
+	 * completion on turn N omits this field. Any unconsumed queued steer/followUp items
+	 * remain in the lane inbox.
+	 */
+	maxTurnsReached?: true;
 	error?: OperationError;
 	fromTipId: string | null;
 	tipId: string | null;
@@ -193,12 +209,14 @@ export interface RunSettings {
 	steeringMode: QueueMode;
 	followUpMode: QueueMode;
 	toolExecution: "sequential" | "parallel";
+	maxTurns?: number;
 }
 
 /** Uniform scope carried by every operation leaf. */
 export interface OperationScope extends Cancellable {
 	settings: RunSettings;
 	latestAssistantEntryId: string | null;
+	completedTurns?: number;
 }
 
 /** Shared backoff data for every retry-wait leaf. */
@@ -338,6 +356,7 @@ export function operationScopeOf(state: OperationState): OperationScope {
 		control: state.control,
 		settings: state.settings,
 		latestAssistantEntryId: state.latestAssistantEntryId,
+		...(state.completedTurns === undefined ? {} : { completedTurns: state.completedTurns }),
 	};
 }
 
@@ -556,9 +575,77 @@ export interface Session<TMetadata extends SessionMetadata = SessionMetadata> ex
 	close(context: Context): Promise<void>;
 }
 
+export interface ReadOnlyBranch {
+	readonly name: string;
+	getTipId(context: Context): Promise<string | null>;
+	findEntries(query: BranchScan | undefined, context: Context): Promise<Entry[]>;
+	findEntry(query: BranchScan | undefined, context: Context): Promise<Entry | undefined>;
+}
+
+export interface ReadOnlySession<TMetadata extends SessionMetadata = SessionMetadata> extends SessionReader {
+	readonly metadata: TMetadata;
+	getEntry(id: string, context: Context): Promise<Entry | undefined>;
+	getName(context: Context): Promise<string | undefined>;
+	getLabel(targetId: string, context: Context): Promise<string | undefined>;
+	findEntries(query: EntryQuery | undefined, context: Context): Promise<Entry[]>;
+	findEntry(query: EntryQuery | undefined, context: Context): Promise<Entry | undefined>;
+	branch(name: string, context: Context): Promise<ReadOnlyBranch | undefined>;
+	close(context: Context): Promise<void>;
+}
+
 export interface SessionCreateOptions {
 	id?: string;
 	parentSessionId?: string;
+	/** Initial value records persisted atomically with session creation. */
+	initialValues?: readonly ValueSetWrite[];
+}
+
+export interface SessionListOptions {
+	/** Filter by header `parentSessionId`; `null` matches top-level sessions with no parent. */
+	parentSessionId?: string | null;
+}
+
+export interface SessionInspectOptions {
+	/**
+	 * Value addresses to project (latest value wins; `op: "delete"` clears).
+	 * Only addresses declared here can be read via `SessionInspectResult.getValue()`.
+	 */
+	values?: readonly Pick<Value<unknown>, "namespace" | "key" | "kind">[];
+	/** Include `activityAt` (latest message timestamp in epoch ms) and `messageCount`. */
+	includeMessageStats?: boolean;
+	/**
+	 * Parse every body line (disabling fast-path substring skipping) to detect malformed JSONL
+	 * records and populate `SessionInspectResult.malformedLineCount`.
+	 */
+	checkIntegrity?: boolean;
+}
+
+export interface SessionInspectResult<TMetadata extends SessionMetadata = SessionMetadata> {
+	readonly metadata: TMetadata;
+	readonly format: "v4" | "v3-legacy";
+	readonly name: string | undefined;
+	readonly activityAt?: number;
+	readonly messageCount?: number;
+	/** Whether the file ended with an unterminated trailing line (torn tail). */
+	readonly truncatedTail: boolean;
+	/** Number of malformed non-empty body lines encountered when `checkIntegrity: true`. */
+	readonly malformedLineCount?: number;
+	/**
+	 * Return the projected value for an address declared in `SessionInspectOptions.values`.
+	 * Undeclared addresses always return `undefined`.
+	 */
+	getValue<T>(address: Value<T>): T | undefined;
+}
+
+export interface SessionMessageScanOptions {
+	/** Optional message role filter (e.g. `"user"`). */
+	role?: AgentMessage["role"];
+}
+
+export interface ScannedSessionMessage {
+	/** Message timestamp in epoch milliseconds. */
+	readonly timestamp: number;
+	readonly message: AgentMessage;
 }
 
 export type ForkOptions =

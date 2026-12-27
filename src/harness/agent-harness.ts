@@ -15,7 +15,13 @@ import type {
 import type { AssistantMessageFrame } from "../shims/assistant-message-frame.ts";
 import type { AgentMessage, AgentToolResult, QueueMode, ThinkingLevel } from "../types.ts";
 import type { BranchPreparation, BranchSummaryResult } from "./compaction/branch-summarization.ts";
-import type { CompactionPreparation, CompactionSettings, CompactResult } from "./compaction/compaction.ts";
+import type {
+	CompactionPreparation,
+	CompactionPrompts,
+	CompactionSettings,
+	CompactResult,
+} from "./compaction/compaction.ts";
+import type { ToolResultCapSettings } from "./utils/tool-result-cap.ts";
 import type { Context } from "./context.ts";
 import type {
 	Closed,
@@ -95,6 +101,18 @@ export type NavigationResult = Result<
 >;
 export type ResumeResult = Result<OperationResultRecord | SuspendedRun, NothingToResume | Closed>;
 export type QueueResult = Result<{ entryId: string }, InvalidMessage | Closed>;
+export type ConditionalQueueResult = Result<
+	{ queued: true; entryId: string } | { queued: false },
+	InvalidMessage | Closed
+>;
+export type InterruptAndPromoteSteerResult = Result<
+	| { promoted: true; interruptedOperationId: string; admission: OperationAdmission }
+	| {
+			promoted: false;
+			reason: "no_active_run" | "already_aborting" | "stale_steer" | "not_aborted" | "lane_busy";
+	  },
+	Closed
+>;
 export type CancelQueuedResult = Result<{ kind: "cancelled" | "already_consumed" | "not_found" }, Closed>;
 export type AbortResult = Result<
 	{ operationId: string; steer: AgentMessage[]; followUp: AgentMessage[] },
@@ -109,10 +127,11 @@ export interface NavigateOptions {
 }
 
 export type OperationRequest =
-	| { kind: "prompt"; operationId?: string; prompt: string; images?: ImageContent[] }
+	| { kind: "prompt"; operationId?: string; maxTurns?: number; prompt: string; images?: ImageContent[] }
 	| {
 			kind: "prompt";
 			operationId?: string;
+			maxTurns?: number;
 			prompt: AgentMessage | AgentMessage[];
 			images?: never;
 			queuedSteer?: never;
@@ -120,6 +139,7 @@ export type OperationRequest =
 	| {
 			kind: "prompt";
 			operationId?: string;
+			maxTurns?: number;
 			/**
 			 * Must be empty; `queuedSteer` exists only to promote pending steer entries into
 			 * a replacement run without appending new prompt text or messages.
@@ -133,9 +153,9 @@ export type OperationRequest =
 			 */
 			queuedSteer: { entryIds: readonly string[]; afterOperationId: string };
 	  }
-	| { kind: "skill"; operationId?: string; name: string; additionalInstructions?: string }
-	| { kind: "prompt_template"; operationId?: string; name: string; args?: string[] }
-	| { kind: "compaction"; operationId?: string; customInstructions?: string }
+	| { kind: "skill"; operationId?: string; maxTurns?: number; name: string; additionalInstructions?: string }
+	| { kind: "prompt_template"; operationId?: string; maxTurns?: number; name: string; args?: string[] }
+	| { kind: "compaction"; operationId?: string; customInstructions?: string; keepRecentTokens?: number }
 	| { kind: "navigation"; operationId?: string; targetId: string | null; options?: NavigateOptions };
 
 export interface OperationAdmission {
@@ -143,6 +163,11 @@ export interface OperationAdmission {
 	kind: "run" | "compaction" | "navigation";
 	startedAt: number;
 }
+
+export type IdempotentAdmission =
+	| { status: "admitted"; admission: OperationAdmission }
+	| { status: "active"; admission: OperationAdmission }
+	| { status: "settled"; outcome: OperationResultRecord };
 
 export type OperationAdmissionError =
 	| LaneBusy
@@ -154,11 +179,14 @@ export type OperationAdmissionError =
 	| UnknownTarget
 	| Closed;
 export type OperationAdmissionResult = Result<OperationAdmission, OperationAdmissionError>;
+export type IdempotentAdmissionResult = Result<IdempotentAdmission, OperationAdmissionError | OperationMismatch>;
 
 export interface DriveOptions {
 	operationId: string;
 	waitForRetry?: boolean;
 	pollDeferred?: boolean;
+	/** When true, aborting `context.abortSignal` triggers durable operation abort and waits for settlement. */
+	abortOnSignal?: boolean;
 }
 
 export interface ModelIdentity {
@@ -286,8 +314,9 @@ export type HarnessEventPayload =
 			followUp: AgentMessage[];
 	  }
 	| ({ type: "run_end"; runId: string; fromTipId: string | null; tipId: string | null; endedAt: number } & (
-			| { status: "completed" | "aborted"; error?: never }
-			| { status: "failed"; error: OperationError }
+			| { status: "completed"; maxTurnsReached?: true; error?: never }
+			| { status: "aborted"; maxTurnsReached?: never; error?: never }
+			| { status: "failed"; maxTurnsReached?: never; error: OperationError }
 	  ))
 	| { type: "fault"; code: string; message: string }
 	| ({ type: "handler_error"; error: string; stack?: string } & (
@@ -358,6 +387,13 @@ export type HarnessEventPayload =
 	  }
 	| { type: "entry_added"; entry: Entry }
 	| { type: "queue_update"; queues: LaneQueuedItem[] }
+	| {
+			type: "queue_item_settled";
+			entryId: string;
+			kind: "steer" | "followUp" | "nextRun" | "write";
+			outcome: "placed" | "cancelled" | "aborted";
+			operationId?: string;
+	  }
 	| ({ type: "value_update" } & (
 			| { value: "session_name"; name: string | undefined }
 			| { value: "entry_label"; targetId: string; label: string | undefined }
@@ -370,7 +406,7 @@ export type HarnessEventPayload =
 			  }
 			| { property: "thinkingLevel"; value: ThinkingLevel; previous: ThinkingLevel }
 			| { property: "activeTools"; value: string[]; previous: string[] }
-			| { property: "tools" | "resources" }
+			| { property: "tools" | "resources" | "systemPrompt" }
 			| {
 					property: "streamOptions";
 					value: AgentHarnessStreamOptions;
@@ -388,7 +424,14 @@ export type HarnessEventPayload =
 			startedAt: number;
 	  }
 	| ({ type: "compaction_end"; runId: string; reason: "manual" | "threshold" | "overflow"; endedAt: number } & (
-			| { status: "completed"; entryId: string; error?: never }
+			| {
+					status: "completed";
+					entryId: string;
+					tokensBefore: number;
+					summaryChars: number;
+					fromHook: boolean;
+					error?: never;
+			  }
 			| { status: "declined" | "aborted"; entryId?: never; error?: never }
 			| { status: "failed"; entryId?: never; error: OperationError }
 	  ))
@@ -543,6 +586,11 @@ export interface Hooks {
 
 export type { EntryProjector } from "./session/types.ts";
 
+/** System prompt string or thunk; method-bivariant so `AgentHarness<Sub>` stays assignable to `AgentHarness<Base>`. */
+export type SystemPromptSource<TContext extends object | undefined = object | undefined> =
+	| string
+	| { bivarianceHack(toolContext: TContext, context: Context): string | Promise<string> }["bivarianceHack"];
+
 export interface AgentHarnessOptions<TContext extends object | undefined = object | undefined> {
 	session: Session;
 	models: Models;
@@ -551,11 +599,16 @@ export interface AgentHarnessOptions<TContext extends object | undefined = objec
 	activeToolNames?: string[];
 	tools?: AgentHarnessTool<TContext>[];
 	toolContext?: TContext | ((context: Context) => TContext | Promise<TContext>);
-	systemPrompt?: string | ((toolContext: TContext, context: Context) => string | Promise<string>);
+	systemPrompt?: SystemPromptSource<TContext>;
 	resources?: Resources;
 	streamOptions?: AgentHarnessStreamOptions;
 	retry?: RetryPolicy;
 	compaction?: CompactionSettings;
+	compactionPrompts?: CompactionPrompts;
+	/** Controls reasoning level for harness-initiated compaction summaries. Defaults to `"preserve"`. */
+	compactionReasoningMode?: "preserve" | "auto";
+	toolResultCap?: ToolResultCapSettings;
+	maxTurns?: number;
 	steeringMode?: QueueMode;
 	followUpMode?: QueueMode;
 	toolExecution?: "sequential" | "parallel";
@@ -587,6 +640,16 @@ export interface AgentLane {
 	appendCustomEntry(customType: string, data: JsonValue | undefined, context: Context): Promise<string>;
 	getResult(operationId: string, context: Context): Promise<OperationResultRecord | undefined>;
 	accept(request: OperationRequest, context: Context): Promise<OperationAdmissionResult>;
+	/**
+	 * Atomically admit an operation keyed by `operationId`.
+	 * Checks both `operationId` and operation `kind` (`"run" | "compaction" | "navigation"`):
+	 * returns `OperationMismatch` if an active or settled operation with the same id has a
+	 * different `kind`. Request payload/arguments are not fingerprinted.
+	 */
+	acceptIdempotent(
+		request: OperationRequest & { operationId: string },
+		context: Context,
+	): Promise<IdempotentAdmissionResult>;
 	drive(options: DriveOptions, context: Context): Promise<DriveResult>;
 	/**
 	 * Request cancellation of `operationId`.
@@ -606,7 +669,10 @@ export interface AgentLane {
 	prompt(message: AgentMessage | AgentMessage[], context: Context): Promise<RunResult>;
 	skill(name: string, additionalInstructions: string | undefined, context: Context): Promise<RunResult>;
 	promptFromTemplate(name: string, args: string[] | undefined, context: Context): Promise<RunResult>;
-	compact(options: { customInstructions?: string } | undefined, context: Context): Promise<CompactionResult>;
+	compact(
+		options: { customInstructions?: string; keepRecentTokens?: number } | undefined,
+		context: Context,
+	): Promise<CompactionResult>;
 	navigateTree(
 		targetId: string | null,
 		options: NavigateOptions | undefined,
@@ -616,6 +682,21 @@ export interface AgentLane {
 	abort(context: Context): Promise<AbortResult>;
 	steer(message: string | AgentMessage, images: ImageContent[] | undefined, context: Context): Promise<QueueResult>;
 	followUp(message: string | AgentMessage, images: ImageContent[] | undefined, context: Context): Promise<QueueResult>;
+	steerIfRunning(
+		message: string | AgentMessage,
+		images: ImageContent[] | undefined,
+		context: Context,
+	): Promise<ConditionalQueueResult>;
+	followUpIfRunning(
+		message: string | AgentMessage,
+		images: ImageContent[] | undefined,
+		context: Context,
+	): Promise<ConditionalQueueResult>;
+	interruptAndPromoteSteer(
+		entryIds: readonly string[],
+		context: Context,
+		options?: { operationId?: string; maxTurns?: number },
+	): Promise<InterruptAndPromoteSteerResult>;
 	nextRun(message: string | AgentMessage, images: ImageContent[] | undefined, context: Context): Promise<QueueResult>;
 	cancelQueued(entryId: string, context: Context): Promise<CancelQueuedResult>;
 	recordUsage(
@@ -638,6 +719,23 @@ export interface AcquireLaneOptions {
 	createAt?: string | null;
 }
 
+/**
+ * Atomic tool/prompt/allowlist update committed as one configuration generation for subsequent
+ * turns/generations (in-flight turns keep the `activeToolNames` captured when admitted;
+ * `prepareGeneration` reads `tools` and `systemPrompt` from the same `Config` snapshot).
+ */
+export interface ToolConfigurationUpdate<TContext extends object | undefined = object | undefined> {
+	/** Omit or pass `undefined` to leave tool definitions unchanged. */
+	readonly tools?: AgentHarnessTool<TContext>[];
+	/** Omit to leave unchanged; explicitly pass `undefined` to clear the system prompt. */
+	readonly systemPrompt?: SystemPromptSource<TContext>;
+	/**
+	 * Optional per-lane active tool allowlists persisted verbatim alongside `tools` and
+	 * `systemPrompt` (matching `lane.setActiveTools`). Validated against definitions at generation time.
+	 */
+	readonly activeTools?: Readonly<Record<string, string[]>>;
+}
+
 export interface AgentHarness<TContext extends object | undefined = object | undefined> {
 	lane(name: string, context: Context): Promise<AgentLane>;
 	lane(name: string, options: AcquireLaneOptions, context: Context): Promise<AgentLane>;
@@ -648,6 +746,9 @@ export interface AgentHarness<TContext extends object | undefined = object | und
 	setLabel(targetId: string, label: string | undefined, context: Context): Promise<void>;
 	getTools(context: Context): Promise<AgentHarnessTool<TContext>[]>;
 	setTools(tools: AgentHarnessTool<TContext>[], context: Context): Promise<void>;
+	getSystemPrompt(context: Context): Promise<SystemPromptSource<TContext> | undefined>;
+	setSystemPrompt(systemPrompt: SystemPromptSource<TContext> | undefined, context: Context): Promise<void>;
+	setToolConfiguration(update: ToolConfigurationUpdate<TContext>, context: Context): Promise<void>;
 	getResources(context: Context): Promise<Resources>;
 	setResources(resources: Resources, context: Context): Promise<void>;
 	getStreamOptions(context: Context): Promise<AgentHarnessStreamOptions>;

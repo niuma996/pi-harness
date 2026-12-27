@@ -1,7 +1,8 @@
 import type { RetryPolicy } from "@earendil-works/pi-ai";
 import type { QueueMode } from "../../types.ts";
 import type { AgentHarnessOptions, DriveOptions, DriveOutcome, HarnessEvent, Resources } from "../agent-harness.ts";
-import type { CompactionSettings } from "../compaction/compaction.ts";
+import type { CompactionPrompts, CompactionSettings } from "../compaction/compaction.ts";
+import type { ToolResultCapSettings } from "../utils/tool-result-cap.ts";
 import { type Context, withoutAbortSignal } from "../context.ts";
 import { createGate, type Gate, type GateControl } from "../execution/effect-gate.ts";
 import type {
@@ -29,6 +30,10 @@ export interface Config<TContext extends object | undefined> {
 	readonly streamOptions: AgentHarnessStreamOptions;
 	readonly retryPolicy: RetryPolicy;
 	readonly compaction: CompactionSettings;
+	readonly compactionPrompts?: CompactionPrompts;
+	readonly compactionReasoningMode?: "preserve" | "auto";
+	readonly toolResultCap?: ToolResultCapSettings;
+	readonly maxTurns?: number;
 	readonly steeringMode: QueueMode;
 	readonly followUpMode: QueueMode;
 	readonly toolExecution: "sequential" | "parallel";

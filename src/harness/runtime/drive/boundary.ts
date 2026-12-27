@@ -6,6 +6,7 @@ import type {
 	AssistantReadyOperation,
 	CheckpointOperation,
 	CommitResult,
+	InboxItem,
 	NewEntry,
 	NormalizedRetryPolicy,
 	OperationScope,
@@ -31,6 +32,7 @@ export interface BoundaryPlacement {
 	writes: Write[];
 	tipId: string | null;
 	inbox: LaneState["inbox"];
+	placedItems: InboxItem[];
 	triggerEntryId?: string;
 	queues?: LaneQueuedItem[];
 }
@@ -142,6 +144,7 @@ export async function planBoundaryInbox<TContext extends object | undefined>(
 		],
 		tipId: parentId,
 		inbox,
+		placedItems: selected,
 		...(triggerEntryId === undefined ? {} : { triggerEntryId }),
 		...(queues === undefined ? {} : { queues }),
 	};
@@ -156,6 +159,16 @@ export function boundaryPlacementEvents(
 ): HarnessEvent[] {
 	return [
 		...committedEntryEvents(placement.entries, commit, lane, runId, firstWriteIndex),
+		...placement.placedItems.map(
+			(item): HarnessEvent => ({
+				type: "queue_item_settled",
+				lane,
+				entryId: item.entryId,
+				kind: item.kind,
+				outcome: "placed",
+				operationId: runId,
+			}),
+		),
 		...(placement.queues === undefined ? [] : [{ type: "queue_update" as const, lane, queues: placement.queues }]),
 	];
 }
@@ -188,7 +201,36 @@ export async function finishRunBoundary<TContext extends object | undefined, TSt
 		capability,
 		async (state, current, meta, reader) => {
 			const placement = await planBoundaryInbox(lane, drive, state, current, reader, state.tipId, true);
+			const atMaxTurns =
+				current.settings.maxTurns !== undefined && (current.completedTurns ?? 0) >= current.settings.maxTurns;
 			if (placement.triggerEntryId !== undefined) {
+				if (atMaxTurns) {
+					if (state.tipId === null) throw new SessionInvariantError("Completed run has no tip");
+					const record = {
+						...operationResultRecord(meta, "completed", state.tipId),
+						maxTurnsReached: true as const,
+					};
+					const cleanup = await operationCleanupWrites(reader, drive.operationId, current, drive.context);
+					return {
+						kind: "finish",
+						writes: cleanup,
+						record,
+						materialize: () => ({ kind: "settled", outcome: record }) as const,
+						events: () => [
+							...pendingEvents,
+							{
+								type: "run_end",
+								lane: lane.name,
+								runId: drive.operationId,
+								status: "completed",
+								maxTurnsReached: true,
+								fromTipId: meta.sourceTipId,
+								tipId: state.tipId,
+								endedAt: record.endedAt,
+							},
+						],
+					};
+				}
 				return {
 					kind: "commit",
 					writes: placement.writes,
@@ -205,6 +247,35 @@ export async function finishRunBoundary<TContext extends object | undefined, TSt
 				placement.entries.length === plannedEntryIds.length &&
 				placement.entries.every((entry, index) => entry.id === plannedEntryIds[index]);
 			if (hookPlanIsCurrent && followUp !== undefined) {
+				if (atMaxTurns) {
+					if (placement.tipId === null) throw new SessionInvariantError("Completed run has no tip");
+					const record = {
+						...operationResultRecord(meta, "completed", placement.tipId),
+						maxTurnsReached: true as const,
+					};
+					const cleanup = await operationCleanupWrites(reader, drive.operationId, current, drive.context);
+					return {
+						kind: "finish",
+						writes: [...placement.writes, ...cleanup],
+						record,
+						lane: { tipId: placement.tipId, inbox: placement.inbox },
+						materialize: () => ({ kind: "settled", outcome: record }) as const,
+						events: (commit) => [
+							...pendingEvents,
+							...boundaryPlacementEvents(placement, commit, 0, lane.name, drive.operationId),
+							{
+								type: "run_end",
+								lane: lane.name,
+								runId: drive.operationId,
+								status: "completed",
+								maxTurnsReached: true,
+								fromTipId: meta.sourceTipId,
+								tipId: placement.tipId,
+								endedAt: record.endedAt,
+							},
+						],
+					};
+				}
 				const entry: NewEntry = {
 					id: followUp.id,
 					parentId: placement.tipId,

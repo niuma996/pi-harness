@@ -13,11 +13,15 @@ import type {
 	AgentLane,
 	CancelQueuedResult,
 	CompactionResult,
+	ConditionalQueueResult,
 	DriveOptions,
 	DriveResult,
 	HarnessEvent,
+	IdempotentAdmissionResult,
+	InterruptAndPromoteSteerResult,
 	LaneConfigEventPayload,
 	LaneExecutionInfo,
+	LaneInfo,
 	LaneSnapshot,
 	ModelIdentity,
 	NavigationResult,
@@ -33,7 +37,8 @@ import type {
 } from "../agent-harness.ts";
 import { type BranchPreparation, prepareBranchEntries } from "../compaction/branch-summarization.ts";
 import { prepareCompaction } from "../compaction/compaction.ts";
-import { awaitWithContext, type Context } from "../context.ts";
+import { validateMaxTurns } from "../config.ts";
+import { awaitWithContext, type Context, withoutAbortSignal } from "../context.ts";
 import { toolResultFromMessage } from "../execution/tools.ts";
 import type { HookRegistry } from "../hooks.ts";
 import { formatPromptTemplateInvocation } from "../prompt-templates.ts";
@@ -61,6 +66,7 @@ import type {
 	InboxItem,
 	InboxItemKind,
 	JsonValue,
+	LaneConfiguration,
 	NavigationReadyToCommitOperation,
 	NewEntry,
 	Operation,
@@ -166,12 +172,17 @@ function selectAcceptedInbox(
 	return { selected, remainder };
 }
 
-function capturedSettings<TContext extends object | undefined>(config: Config<TContext>): RunSettings {
+function capturedSettings<TContext extends object | undefined>(
+	config: Config<TContext>,
+	maxTurnsOverride?: number,
+): RunSettings {
+	const maxTurns = maxTurnsOverride ?? config.maxTurns;
 	return {
 		compaction: config.compaction,
 		steeringMode: config.steeringMode,
 		followUpMode: config.followUpMode,
 		toolExecution: config.toolExecution,
+		...(maxTurns === undefined ? {} : { maxTurns }),
 	};
 }
 
@@ -486,22 +497,107 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 		const operationId = request.operationId ?? this.session.idGenerator.next(startedAt);
 		const acceptanceConfig = this.readConfig();
 		if (request.kind === "compaction") {
-			return this.acceptCompaction(request, operationId, startedAt, acceptanceConfig, context);
+			return this.acceptCompaction(request, operationId, startedAt, acceptanceConfig, false, context);
 		}
 		if (request.kind === "navigation") {
-			return this.acceptNavigation(request, operationId, startedAt, acceptanceConfig, context);
+			return this.acceptNavigation(request, operationId, startedAt, acceptanceConfig, false, context);
 		}
 
-		return this.acceptRun(request, operationId, startedAt, acceptanceConfig, context);
+		return this.acceptRun(request, operationId, startedAt, acceptanceConfig, false, context);
 	}
 
+	async acceptIdempotent(
+		request: OperationRequest & { operationId: string },
+		context: Context,
+	): Promise<IdempotentAdmissionResult> {
+		if (this.closedError instanceof HarnessClosed) {
+			return Result.err(new Closed({ message: this.closedError.message }));
+		}
+		this.assertOpen();
+		const startedAt = Date.now();
+		const operationId = request.operationId;
+		const acceptanceConfig = this.readConfig();
+		if (request.kind === "compaction") {
+			return this.acceptCompaction(request, operationId, startedAt, acceptanceConfig, true, context);
+		}
+		if (request.kind === "navigation") {
+			return this.acceptNavigation(request, operationId, startedAt, acceptanceConfig, true, context);
+		}
+
+		return this.acceptRun(request, operationId, startedAt, acceptanceConfig, true, context);
+	}
+
+	private async checkIdempotentAdmission(
+		state: LaneState,
+		reader: SessionReader,
+		operationId: string,
+		expectedKind: OperationMeta["intent"]["kind"],
+		context: Context,
+	): Promise<IdempotentAdmissionResult | undefined> {
+		const existing = await reader.getValue(operationResultValue(operationId), context);
+		if (existing !== undefined) {
+			if (existing.value.kind !== expectedKind) {
+				return Result.err(
+					new OperationMismatch({
+						lane: this.name,
+						expectedOperationId: operationId,
+						...(state.operation === null ? {} : { currentOperationId: state.operation.meta.operationId }),
+						...(state.lastOperationId === null ? {} : { lastOperationId: state.lastOperationId }),
+						message: `Operation ${operationId} already settled as ${existing.value.kind}, not ${expectedKind}`,
+					}),
+				);
+			}
+			return Result.ok({ status: "settled", outcome: existing.value });
+		}
+		if (state.operation?.meta.operationId === operationId) {
+			if (state.operation.meta.intent.kind !== expectedKind) {
+				return Result.err(
+					new OperationMismatch({
+						lane: this.name,
+						expectedOperationId: operationId,
+						currentOperationId: operationId,
+						...(state.lastOperationId === null ? {} : { lastOperationId: state.lastOperationId }),
+						message: `Operation ${operationId} is already active as ${state.operation.meta.intent.kind}, not ${expectedKind}`,
+					}),
+				);
+			}
+			return Result.ok({
+				status: "active",
+				admission: {
+					operationId,
+					kind: state.operation.meta.intent.kind,
+					startedAt: state.operation.meta.startedAt,
+				},
+			});
+		}
+		return undefined;
+	}
+
+	private acceptRun(
+		request: Extract<OperationRequest, { kind: "prompt" | "skill" | "prompt_template" }>,
+		operationId: string,
+		startedAt: number,
+		acceptanceConfig: Config<TContext>,
+		idempotent: false,
+		context: Context,
+	): Promise<OperationAdmissionResult>;
+	private acceptRun(
+		request: Extract<OperationRequest, { kind: "prompt" | "skill" | "prompt_template" }>,
+		operationId: string,
+		startedAt: number,
+		acceptanceConfig: Config<TContext>,
+		idempotent: true,
+		context: Context,
+	): Promise<IdempotentAdmissionResult>;
 	private async acceptRun(
 		request: Extract<OperationRequest, { kind: "prompt" | "skill" | "prompt_template" }>,
 		operationId: string,
 		startedAt: number,
 		acceptanceConfig: Config<TContext>,
+		idempotent: boolean,
 		context: Context,
-	): Promise<OperationAdmissionResult> {
+	): Promise<OperationAdmissionResult | IdempotentAdmissionResult> {
+		validateMaxTurns(request.maxTurns);
 		let messages: AgentMessage[];
 		switch (request.kind) {
 			case "prompt":
@@ -583,7 +679,11 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 		}
 		const prompt = messages.map((message) => ({ id: this.session.idGenerator.next(startedAt), message }));
 
-		return this.command<OperationAdmissionResult>(async (state, reader) => {
+		return this.command<OperationAdmissionResult | IdempotentAdmissionResult>(async (state, reader) => {
+			if (idempotent) {
+				const existing = await this.checkIdempotentAdmission(state, reader, operationId, "run", context);
+				if (existing !== undefined) return { kind: "return", result: existing };
+			}
 			if (state.operation !== null) {
 				return {
 					kind: "return",
@@ -671,7 +771,7 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 			const operationState: StartingOperation = {
 				at: "starting",
 				control: { status: "running" },
-				settings: capturedSettings(acceptanceConfig),
+				settings: capturedSettings(acceptanceConfig, request.maxTurns),
 				latestAssistantEntryId: null,
 			};
 			const remainingQueues = await readLaneQueues(reader, inbox, context);
@@ -692,13 +792,26 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 					setValue(laneStateValue(this.name), durableLaneState(state, operationId, inbox)),
 				],
 				next,
-				materialize: () => Result.ok({ operationId, kind: "run", startedAt }),
+				materialize: () => {
+					const admission: OperationAdmission = { operationId, kind: "run", startedAt };
+					return idempotent ? Result.ok({ status: "admitted" as const, admission }) : Result.ok(admission);
+				},
 				events: (commit) => {
 					const events: HarnessEvent[] = [
 						{ type: "run_start", runId: operationId, startedAt, lane: this.name },
 						...committedEntryEvents(entries, commit, this.name, operationId),
 					];
 					if (selectedItems.length > 0) {
+						for (const item of selectedItems) {
+							events.push({
+								type: "queue_item_settled",
+								lane: this.name,
+								entryId: item.entryId,
+								kind: item.kind,
+								outcome: "placed",
+								operationId,
+							});
+						}
 						events.push({ type: "queue_update", queues: remainingQueues, lane: this.name });
 					}
 					return events;
@@ -712,10 +825,41 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 		operationId: string,
 		startedAt: number,
 		acceptanceConfig: Config<TContext>,
+		idempotent: false,
 		context: Context,
-	): Promise<OperationAdmissionResult> {
+	): Promise<OperationAdmissionResult>;
+	private acceptCompaction(
+		request: Extract<OperationRequest, { kind: "compaction" }>,
+		operationId: string,
+		startedAt: number,
+		acceptanceConfig: Config<TContext>,
+		idempotent: true,
+		context: Context,
+	): Promise<IdempotentAdmissionResult>;
+	private acceptCompaction(
+		request: Extract<OperationRequest, { kind: "compaction" }>,
+		operationId: string,
+		startedAt: number,
+		acceptanceConfig: Config<TContext>,
+		idempotent: boolean,
+		context: Context,
+	): Promise<OperationAdmissionResult | IdempotentAdmissionResult> {
+		if (
+			request.keepRecentTokens !== undefined &&
+			(!Number.isSafeInteger(request.keepRecentTokens) || request.keepRecentTokens < 0)
+		) {
+			throw new RangeError("keepRecentTokens must be a finite non-negative safe integer");
+		}
 		const taskId = this.session.idGenerator.next(startedAt);
-		return this.command<OperationAdmissionResult>(async (state, reader) => {
+		const effectiveCompaction =
+			request.keepRecentTokens === undefined
+				? acceptanceConfig.compaction
+				: { ...acceptanceConfig.compaction, keepRecentTokens: request.keepRecentTokens };
+		return this.command<OperationAdmissionResult | IdempotentAdmissionResult>(async (state, reader) => {
+			if (idempotent) {
+				const existing = await this.checkIdempotentAdmission(state, reader, operationId, "compaction", context);
+				if (existing !== undefined) return { kind: "return", result: existing };
+			}
 			if (state.operation !== null) {
 				return {
 					kind: "return",
@@ -738,7 +882,7 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 								context,
 							)
 						).reverse();
-			const prepared = prepareCompaction(path, acceptanceConfig.compaction);
+			const prepared = prepareCompaction(path, effectiveCompaction);
 			if (!prepared.ok) throw prepared.error;
 			if (prepared.value === undefined) {
 				return {
@@ -759,6 +903,7 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 				intent: {
 					kind: "compaction",
 					...(request.customInstructions === undefined ? {} : { customInstructions: request.customInstructions }),
+					...(request.keepRecentTokens === undefined ? {} : { keepRecentTokens: request.keepRecentTokens }),
 				},
 			};
 			const operationState: SummaryDecidingOperation = {
@@ -782,7 +927,10 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 					setValue(laneStateValue(this.name), durableLaneState(state, operationId)),
 				],
 				next: { ...state, operation: { meta, state: operationState } },
-				materialize: () => Result.ok({ operationId, kind: "compaction", startedAt }),
+				materialize: () => {
+					const admission: OperationAdmission = { operationId, kind: "compaction", startedAt };
+					return idempotent ? Result.ok({ status: "admitted" as const, admission }) : Result.ok(admission);
+				},
 				events: () => [
 					{ type: "compaction_start", lane: this.name, runId: operationId, reason: "manual", startedAt },
 				],
@@ -790,17 +938,45 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 		}, context);
 	}
 
+	private acceptNavigation(
+		request: Extract<OperationRequest, { kind: "navigation" }>,
+		operationId: string,
+		startedAt: number,
+		acceptanceConfig: Config<TContext>,
+		idempotent: false,
+		context: Context,
+	): Promise<OperationAdmissionResult>;
+	private acceptNavigation(
+		request: Extract<OperationRequest, { kind: "navigation" }>,
+		operationId: string,
+		startedAt: number,
+		acceptanceConfig: Config<TContext>,
+		idempotent: true,
+		context: Context,
+	): Promise<IdempotentAdmissionResult>;
 	private async acceptNavigation(
 		request: Extract<OperationRequest, { kind: "navigation" }>,
 		operationId: string,
 		startedAt: number,
 		acceptanceConfig: Config<TContext>,
+		idempotent: boolean,
 		context: Context,
-	): Promise<OperationAdmissionResult> {
+	): Promise<OperationAdmissionResult | IdempotentAdmissionResult> {
 		const taskId = this.session.idGenerator.next(startedAt);
 		const targetId = request.targetId;
 		const options = request.options ?? {};
 		const summarize = options.summarize ?? false;
+		if (idempotent) {
+			const early = await this.command<IdempotentAdmissionResult | undefined>(
+				(state, reader) =>
+					this.checkIdempotentAdmission(state, reader, operationId, "navigation", context).then((result) => ({
+						kind: "return",
+						result,
+					})),
+				context,
+			);
+			if (early !== undefined) return early;
+		}
 		for (;;) {
 			const observedTipId = this.state.tipId;
 			let preparation: BranchPreparation | undefined;
@@ -825,8 +1001,19 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 					);
 				}
 			}
-			const accepted = await this.command<OperationAdmissionResult | undefined>(async (state, reader) => {
-				if (state.operation !== null) {
+			const accepted = await this.command<OperationAdmissionResult | IdempotentAdmissionResult | undefined>(
+				async (state, reader) => {
+					if (idempotent) {
+						const existing = await this.checkIdempotentAdmission(
+							state,
+							reader,
+							operationId,
+							"navigation",
+							context,
+						);
+						if (existing !== undefined) return { kind: "return", result: existing };
+					}
+					if (state.operation !== null) {
 					return {
 						kind: "return",
 						result: Result.err(
@@ -941,7 +1128,10 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 					kind: "commit",
 					writes,
 					next: { ...state, operation: { meta, state: operationState } },
-					materialize: () => Result.ok({ operationId, kind: "navigation", startedAt }),
+					materialize: () => {
+						const admission: OperationAdmission = { operationId, kind: "navigation", startedAt };
+						return idempotent ? Result.ok({ status: "admitted" as const, admission }) : Result.ok(admission);
+					},
 					events: () => [{ type: "navigation_start", lane: this.name, runId: operationId, targetId, startedAt }],
 				};
 			}, context);
@@ -955,81 +1145,100 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 		}
 		this.assertOpen();
 
-		for (;;) {
-			const claim = await this.command<DriveClaim>(async (state, reader) => {
-				const signal = context.abortSignal;
-				if (signal?.aborted) {
-					const reason: unknown = signal.reason;
-					return {
-						kind: "reject",
-						error: reason instanceof Error ? reason : new DOMException("The operation was aborted", "AbortError"),
-					};
-				}
-				if (state.operation?.meta.operationId === options.operationId) {
-					if (this.activeDrive === undefined) {
-						const drive = new Drive(options, context);
-						this.activeDrive = drive;
-						this.signalStateChange();
-						return { kind: "return", result: { kind: "observe", drive, installed: true } };
+		const abortSignal = options.abortOnSignal === true ? context.abortSignal : undefined;
+		const driveContext = abortSignal !== undefined ? withoutAbortSignal(context) : context;
+		let abortTriggered = false;
+		const triggerAbort = (): void => {
+			if (abortTriggered) return;
+			abortTriggered = true;
+			void this.requestOperationAbort(options.operationId, driveContext).catch(() => undefined);
+		};
+		if (abortSignal !== undefined) {
+			if (abortSignal.aborted) triggerAbort();
+			else abortSignal.addEventListener("abort", triggerAbort, { once: true });
+		}
+
+		try {
+			for (;;) {
+				const claim = await this.command<DriveClaim>(async (state, reader) => {
+					const signal = driveContext.abortSignal;
+					if (signal?.aborted) {
+						const reason: unknown = signal.reason;
+						return {
+							kind: "reject",
+							error: reason instanceof Error ? reason : new DOMException("The operation was aborted", "AbortError"),
+						};
 					}
-					return {
-						kind: "return",
-						result:
-							this.activeDrive.operationId === options.operationId
-								? { kind: "observe", drive: this.activeDrive, installed: false }
-								: { kind: "occupied", drive: this.activeDrive },
-					};
-				}
-
-				const stored = await reader.getValue(operationResultValue(options.operationId), context);
-				return stored === undefined
-					? {
+					if (state.operation?.meta.operationId === options.operationId) {
+						if (this.activeDrive === undefined) {
+							const drive = new Drive(options, driveContext);
+							this.activeDrive = drive;
+							this.signalStateChange();
+							return { kind: "return", result: { kind: "observe", drive, installed: true } };
+						}
+						return {
 							kind: "return",
-							result: {
-								kind: "mismatch",
-								error: this.mismatch(
-									options.operationId,
-									state.operation?.meta.operationId ?? null,
-									state.lastOperationId,
-								),
-							},
-						}
-					: { kind: "return", result: { kind: "settled", outcome: stored.value } };
-			}, context);
+							result:
+								this.activeDrive.operationId === options.operationId
+									? { kind: "observe", drive: this.activeDrive, installed: false }
+									: { kind: "occupied", drive: this.activeDrive },
+						};
+					}
 
-			if (claim.kind === "settled") return Result.ok({ kind: "settled", outcome: claim.outcome });
-			if (claim.kind === "mismatch") return Result.err(claim.error);
-			if (claim.kind === "occupied") {
-				await awaitWithContext(claim.drive.completion, context);
-				continue;
-			}
-			if (claim.installed) {
-				void driveOperation(this, claim.drive).then(
-					(outcome) => {
-						if (this.activeDrive === claim.drive) {
-							this.activeDrive = undefined;
-							this.signalStateChange();
-						}
-						claim.drive.settle(outcome);
-					},
-					(error: unknown) => {
-						let failure: unknown = this.closedError;
-						if (failure === undefined) {
-							try {
-								failure = this.onFault(error, claim.drive.context);
-							} catch (faultError) {
-								failure = faultError;
+					const stored = await reader.getValue(operationResultValue(options.operationId), driveContext);
+					return stored === undefined
+						? {
+								kind: "return",
+								result: {
+									kind: "mismatch",
+									error: this.mismatch(
+										options.operationId,
+										state.operation?.meta.operationId ?? null,
+										state.lastOperationId,
+									),
+								},
 							}
-						}
-						if (this.activeDrive === claim.drive) {
-							this.activeDrive = undefined;
-							this.signalStateChange();
-						}
-						claim.drive.fail(failure);
-					},
-				);
+						: { kind: "return", result: { kind: "settled", outcome: stored.value } };
+				}, driveContext);
+
+				if (claim.kind === "settled") return Result.ok({ kind: "settled", outcome: claim.outcome });
+				if (claim.kind === "mismatch") return Result.err(claim.error);
+				if (claim.kind === "occupied") {
+					await awaitWithContext(claim.drive.completion, driveContext);
+					continue;
+				}
+				if (claim.installed) {
+					void driveOperation(this, claim.drive).then(
+						(outcome) => {
+							if (this.activeDrive === claim.drive) {
+								this.activeDrive = undefined;
+								this.signalStateChange();
+							}
+							claim.drive.settle(outcome);
+						},
+						(error: unknown) => {
+							let failure: unknown = this.closedError;
+							if (failure === undefined) {
+								try {
+									failure = this.onFault(error, claim.drive.context);
+								} catch (faultError) {
+									failure = faultError;
+								}
+							}
+							if (this.activeDrive === claim.drive) {
+								this.activeDrive = undefined;
+								this.signalStateChange();
+							}
+							claim.drive.fail(failure);
+						},
+					);
+				}
+				return Result.ok(await awaitWithContext(claim.drive.completion, driveContext));
 			}
-			return Result.ok(await awaitWithContext(claim.drive.completion, context));
+		} finally {
+			if (abortSignal !== undefined) {
+				abortSignal.removeEventListener("abort", triggerAbort);
+			}
 		}
 	}
 
@@ -1144,6 +1353,16 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 							...(queuedSteerIds === undefined ? {} : { queuePreserved: true as const }),
 							lane: this.name,
 						},
+						...removed.map(
+							(item): HarnessEvent => ({
+								type: "queue_item_settled",
+								lane: this.name,
+								entryId: item.entryId,
+								kind: item.kind,
+								outcome: "aborted",
+								operationId,
+							}),
+						),
 						...(removed.length === 0 ? [] : [{ type: "queue_update" as const, queues, lane: this.name }]),
 					],
 				};
@@ -1166,29 +1385,39 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 		return this.requestOperationAbort(operationId, context, options && new Set(options.queuedSteerIds));
 	}
 
+	/** Package-internal synchronous lane overview snapshot for `Harness.watchSession`. */
+	snapshotLaneInfo(): LaneInfo {
+		const operation = this.state.operation;
+		const captured = operation === null ? undefined : capturedModel(operation);
+		const current =
+			operation === null
+				? null
+				: {
+						id: operation.meta.operationId,
+						kind: operation.meta.intent.kind,
+						status:
+							operation.state.control.status === "cancel_requested"
+								? ("aborting" as const)
+								: ("open" as const),
+						startedAt: operation.meta.startedAt,
+						...(captured === undefined ? {} : { capturedModel: captured }),
+					};
+		return {
+			name: this.name,
+			tipId: this.state.tipId,
+			operation: current,
+		};
+	}
+
 	inspectExecution(context: Context): Promise<LaneExecutionInfo> {
-		return this.readLane((state) => {
-			const operation = state.operation;
-			const captured = operation === null ? undefined : capturedModel(operation);
-			const current =
-				operation === null
-					? null
-					: {
-							id: operation.meta.operationId,
-							kind: operation.meta.intent.kind,
-							status:
-								operation.state.control.status === "cancel_requested"
-									? ("aborting" as const)
-									: ("open" as const),
-							startedAt: operation.meta.startedAt,
-							...(captured === undefined ? {} : { capturedModel: captured }),
-						};
+		return this.readLane(() => {
+			const info = this.snapshotLaneInfo();
 			return {
-				lane: this.name,
-				tipId: state.tipId,
-				configuredModel: state.configuration.model,
-				current,
-				lastOperationId: state.lastOperationId,
+				lane: info.name,
+				tipId: info.tipId,
+				configuredModel: this.state.configuration.model,
+				current: info.operation,
+				lastOperationId: this.state.lastOperationId,
 			};
 		}, context);
 	}
@@ -1260,11 +1489,15 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 		);
 	}
 
-	async compact(options: { customInstructions?: string } | undefined, context: Context): Promise<CompactionResult> {
+	async compact(
+		options: { customInstructions?: string; keepRecentTokens?: number } | undefined,
+		context: Context,
+	): Promise<CompactionResult> {
 		const admission = await this.accept(
 			{
 				kind: "compaction",
 				...(options?.customInstructions === undefined ? {} : { customInstructions: options.customInstructions }),
+				...(options?.keepRecentTokens === undefined ? {} : { keepRecentTokens: options.keepRecentTokens }),
 			},
 			context,
 		);
@@ -1479,7 +1712,7 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 	}
 
 	steer(message: string | AgentMessage, images: ImageContent[] | undefined, context: Context): Promise<QueueResult> {
-		return this.enqueue("steer", message, images, context);
+		return this.enqueue("steer", message, images, "always", context);
 	}
 
 	followUp(
@@ -1487,19 +1720,177 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 		images: ImageContent[] | undefined,
 		context: Context,
 	): Promise<QueueResult> {
-		return this.enqueue("followUp", message, images, context);
+		return this.enqueue("followUp", message, images, "always", context);
+	}
+
+	steerIfRunning(
+		message: string | AgentMessage,
+		images: ImageContent[] | undefined,
+		context: Context,
+	): Promise<ConditionalQueueResult> {
+		return this.enqueue("steer", message, images, "running_run", context);
+	}
+
+	followUpIfRunning(
+		message: string | AgentMessage,
+		images: ImageContent[] | undefined,
+		context: Context,
+	): Promise<ConditionalQueueResult> {
+		return this.enqueue("followUp", message, images, "running_run", context);
 	}
 
 	nextRun(message: string | AgentMessage, images: ImageContent[] | undefined, context: Context): Promise<QueueResult> {
-		return this.enqueue("nextRun", message, images, context);
+		return this.enqueue("nextRun", message, images, "always", context);
 	}
 
+	async interruptAndPromoteSteer(
+		entryIds: readonly string[],
+		context: Context,
+		options?: { operationId?: string; maxTurns?: number },
+	): Promise<InterruptAndPromoteSteerResult> {
+		if (this.closedError instanceof HarnessClosed) {
+			return Result.err(new Closed({ message: this.closedError.message }));
+		}
+		this.assertOpen();
+		if (options?.maxTurns !== undefined) validateMaxTurns(options.maxTurns);
+		const steerIdSet = new Set(entryIds);
+
+		let drive: Drive | undefined;
+		let resolveCancellation!: () => void;
+		let rejectCancellation!: (error: unknown) => void;
+		const cancellation = new Promise<void>((resolve, reject) => {
+			resolveCancellation = resolve;
+			rejectCancellation = reject;
+		});
+		void cancellation.catch(() => {});
+		let gateSettled = false;
+		const settleGate = (signal: boolean): void => {
+			if (gateSettled) return;
+			gateSettled = true;
+			resolveCancellation();
+			if (signal) drive?.signalAbort();
+		};
+
+		let interruptedOperationId: string;
+		try {
+			const abortDecision = await this.command<
+				| { ok: true; operationId: string }
+				| { ok: false; reason: "no_active_run" | "already_aborting" | "stale_steer" }
+			>(async (state) => {
+				const operation = state.operation;
+				if (operation === null || operation.meta.intent.kind !== "run") {
+					return { kind: "return", result: { ok: false, reason: "no_active_run" } };
+				}
+				if (operation.state.control.status === "cancel_requested") {
+					return { kind: "return", result: { ok: false, reason: "already_aborting" } };
+				}
+				if (!state.inbox.some((item) => item.kind === "steer" && steerIdSet.has(item.entryId))) {
+					return { kind: "return", result: { ok: false, reason: "stale_steer" } };
+				}
+				const operationId = operation.meta.operationId;
+				drive = this.activeDrive?.operationId === operationId ? this.activeDrive : undefined;
+				drive?.beginAbort(cancellation);
+				const operationState: OperationState = {
+					...operation.state,
+					control: {
+						status: "cancel_requested",
+						requestedAt: Date.now(),
+						queuePreserved: true as const,
+					},
+				};
+				return {
+					kind: "commit",
+					writes: [
+						setValue(operationStateValue(operationId), operationState),
+						setValue(laneStateValue(this.name), durableLaneState(state, operationId, state.inbox)),
+					],
+					next: { ...state, operation: { meta: operation.meta, state: operationState } },
+					materialize: () => {
+						settleGate(true);
+						return { ok: true as const, operationId };
+					},
+					events: () => [
+						{
+							type: "operation_abort",
+							operationId,
+							steer: [],
+							followUp: [],
+							queuePreserved: true as const,
+							lane: this.name,
+						},
+					],
+				};
+			}, context);
+			settleGate(false);
+			if (!abortDecision.ok) {
+				return Result.ok({ promoted: false, reason: abortDecision.reason });
+			}
+			interruptedOperationId = abortDecision.operationId;
+		} catch (error) {
+			if (!gateSettled) rejectCancellation(error);
+			throw error;
+		}
+
+		const settled = await this.drive({ operationId: interruptedOperationId }, context);
+		if (!settled.ok) {
+			if (settled.error._tag === "Closed") return Result.err(settled.error);
+			return Result.ok({ promoted: false, reason: "not_aborted" });
+		}
+		if (settled.value.kind !== "settled" || settled.value.outcome.status !== "aborted") {
+			return Result.ok({ promoted: false, reason: "not_aborted" });
+		}
+
+		const admitted = await this.accept(
+			{
+				kind: "prompt",
+				prompt: [],
+				queuedSteer: { entryIds, afterOperationId: interruptedOperationId },
+				...(options?.operationId === undefined ? {} : { operationId: options.operationId }),
+				...(options?.maxTurns === undefined ? {} : { maxTurns: options.maxTurns }),
+			},
+			context,
+		);
+		if (!admitted.ok) {
+			if (admitted.error._tag === "Closed") return Result.err(admitted.error);
+			if (admitted.error._tag === "InvalidMessage") {
+				return Result.ok({ promoted: false, reason: "stale_steer" });
+			}
+			if (admitted.error._tag === "LaneBusy") {
+				return Result.ok({ promoted: false, reason: "lane_busy" });
+			}
+			throw this.onFault(
+				new SessionInvariantError(`Steer promotion accept returned ${admitted.error._tag}`),
+				context,
+			);
+		}
+		return Result.ok({
+			promoted: true,
+			interruptedOperationId,
+			admission: admitted.value,
+		});
+	}
+
+	private enqueue(
+		kind: "steer" | "followUp" | "nextRun",
+		input: string | AgentMessage,
+		images: ImageContent[] | undefined,
+		when: "always",
+		context: Context,
+	): Promise<QueueResult>;
+	private enqueue(
+		kind: "steer" | "followUp" | "nextRun",
+		input: string | AgentMessage,
+		images: ImageContent[] | undefined,
+		when: "running_run",
+		context: Context,
+	): Promise<ConditionalQueueResult>;
 	private async enqueue(
 		kind: "steer" | "followUp" | "nextRun",
 		input: string | AgentMessage,
 		images: ImageContent[] | undefined,
+		when: "always" | "running_run",
 		context: Context,
-	): Promise<QueueResult> {
+	): Promise<QueueResult | ConditionalQueueResult> {
 		if (this.closedError instanceof HarnessClosed) {
 			return Result.err(new Closed({ message: this.closedError.message }));
 		}
@@ -1556,7 +1947,10 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 						};
 		}
 		const entryId = this.session.idGenerator.next(at);
-		return this.command<QueueResult>(async (state, reader) => {
+		return this.command<QueueResult | ConditionalQueueResult>(async (state, reader) => {
+			if (when === "running_run" && state.operation?.meta.intent.kind !== "run") {
+				return { kind: "return", result: Result.ok({ queued: false as const }) };
+			}
 			const inbox = [...state.inbox, { entryId, kind }];
 			const queues = [
 				...(await readLaneQueues(reader, state.inbox, context)),
@@ -1572,7 +1966,8 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 					),
 				],
 				next: { ...state, inbox },
-				materialize: () => Result.ok({ entryId }),
+				materialize: () =>
+					when === "running_run" ? Result.ok({ queued: true as const, entryId }) : Result.ok({ entryId }),
 				events: () => [{ type: "queue_update", queues, lane: this.name }],
 			};
 		}, context);
@@ -1608,7 +2003,16 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 				],
 				next: { ...state, inbox },
 				materialize: () => Result.ok({ kind: "cancelled" }),
-				events: () => [{ type: "queue_update", queues, lane: this.name }],
+				events: () => [
+					{
+						type: "queue_item_settled",
+						lane: this.name,
+						entryId,
+						kind: queued.kind,
+						outcome: "cancelled",
+					},
+					{ type: "queue_update", queues, lane: this.name },
+				],
 			};
 		}, context);
 	}
@@ -2021,6 +2425,15 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 					materialize: () => id,
 					events: (commit) => [
 						...committedEntryEvents(entries, commit, this.name),
+						...queued.map(
+							(item): HarnessEvent => ({
+								type: "queue_item_settled",
+								lane: this.name,
+								entryId: item.entryId,
+								kind: item.kind,
+								outcome: "placed",
+							}),
+						),
 						...(queues === undefined ? [] : [{ type: "queue_update" as const, queues, lane: this.name }]),
 					],
 				};
@@ -2051,6 +2464,17 @@ export class Lane<TContext extends object | undefined> implements AgentLane {
 				events: () => [{ type: "queue_update", queues, lane: this.name }],
 			};
 		}, context);
+	}
+
+	/** Package-internal idle-window check for `Harness.setToolConfiguration`. */
+	getIdleBlocker(): { owner: Promise<void>; change: Promise<void> } | undefined {
+		return this.idleOwner === undefined ? undefined : { owner: this.idleOwner, change: this.stateChange };
+	}
+
+	/** Package-internal configuration publication for `Harness.setToolConfiguration`. */
+	applyConfiguration(configuration: LaneConfiguration): void {
+		this.state = { ...this.state, configuration };
+		this.signalStateChange();
 	}
 
 	seal(error: Error): Promise<void> {

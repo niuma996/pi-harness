@@ -49,14 +49,141 @@ try {
 	writeFileSync(join(consumer, "consumer.ts"), exports.map((name, index) =>
 		`import * as entry${index} from ${JSON.stringify(name)};\nvoid entry${index};`,
 	).join("\n") + `
-import { BACKGROUND_CONTEXT, type Context, type JsonValue } from ${JSON.stringify(manifest.name)};
+import {
+	BACKGROUND_CONTEXT,
+	buildContextEntries,
+	buildSessionContext,
+	type CompactionPrompts,
+	type ConditionalQueueResult,
+	type Context,
+	appendToolResultNote,
+	capToolResultContent,
+	DEFAULT_TOOL_RESULT_CAP_SETTINGS,
+	estimateCjkAwareTextTokens,
+	estimateCjkAwareTokens,
+	type IdempotentAdmission,
+	type IdempotentAdmissionResult,
+	type InterruptAndPromoteSteerResult,
+	inspectJsonlSessionFile,
+	isContextMessage,
+	isOperationReplyEntry,
+	type JsonValue,
+	measureToolResultContent,
+	type ReadContentDecoder,
+	type ReadContentDecoderContext,
+	type ReadOnlySession,
+	reduceSessionSnapshot,
+	resolveCompactionReasoning,
+	resolveOperationReplyEntry,
+	resolveToolResultCapSettings,
+	type ScannedSessionMessage,
+	scanJsonlSessionMessages,
+	type SessionInspectOptions,
+	type SessionInspectResult,
+	type SessionListOptions,
+	type SessionMessageScanOptions,
+	sessionEntryToContextMessages,
+	type SystemPromptSource,
+	type ToolConfigurationUpdate,
+	type ToolResultCapOverride,
+	type ToolResultCapSettings,
+	type ToolResultTruncatedEvent,
+	type ToolResultTruncateEffect,
+	withModelTelemetry,
+} from ${JSON.stringify(manifest.name)};
+import { reduceSessionSnapshot as subpathReduceSessionSnapshot } from ${JSON.stringify(`${manifest.name}/harness/runtime/reducer`)};
+import {
+	buildContextEntries as sessionBuildContextEntries,
+	buildSessionContext as sessionBuildSessionContext,
+	inspectJsonlSessionFile as sessionInspectJsonlSessionFile,
+	isContextMessage as sessionIsContextMessage,
+	isOperationReplyEntry as sessionIsOperationReplyEntry,
+	type OperationReplyBounds,
+	type OperationReplyEntry,
+	type ReadOnlySession as SubpathReadOnlySession,
+	resolveOperationReplyEntry as sessionResolveOperationReplyEntry,
+	type ScannedSessionMessage as SubpathScannedSessionMessage,
+	scanJsonlSessionMessages as sessionScanJsonlSessionMessages,
+	type SessionContextBuildOptions,
+	type SessionEntryLookup,
+	type SessionInspectOptions as SubpathSessionInspectOptions,
+	type SessionInspectResult as SubpathSessionInspectResult,
+	type SessionListOptions as SubpathSessionListOptions,
+	type SessionMessageScanOptions as SubpathSessionMessageScanOptions,
+	sessionEntryToContextMessages as sessionEntryToMessages,
+} from ${JSON.stringify(`${manifest.name}/harness/session`)};
 import { type ConversationViewPublisher, type ChordViewBridge, createConversationViewPublisher } from ${JSON.stringify(`${manifest.name}/experimental/pico3`)};
 const context: Context = BACKGROUND_CONTEXT;
 const signal: AbortSignal | undefined = context.abortSignal;
 const json: JsonValue = { nested: [true, null, "value"] };
 type Publisher = ConversationViewPublisher & { subscribe(listener: () => void): () => void };
 function observe(bridge: ChordViewBridge<Publisher>) { return bridge.view.subscribe(() => {}); }
-void [signal, json, observe, createConversationViewPublisher];
+type SessionTypeChecks = [
+	CompactionPrompts,
+	ConditionalQueueResult,
+	IdempotentAdmission,
+	IdempotentAdmissionResult,
+	InterruptAndPromoteSteerResult,
+	OperationReplyBounds,
+	OperationReplyEntry,
+	SessionContextBuildOptions,
+	SessionEntryLookup,
+	ReadOnlySession,
+	ReadContentDecoder,
+	ReadContentDecoderContext,
+	SubpathReadOnlySession,
+	ScannedSessionMessage,
+	SubpathScannedSessionMessage,
+	SessionInspectOptions,
+	SubpathSessionInspectOptions,
+	SessionInspectResult,
+	SubpathSessionInspectResult,
+	SessionListOptions,
+	SubpathSessionListOptions,
+	SessionMessageScanOptions,
+	SubpathSessionMessageScanOptions,
+	SystemPromptSource,
+	ToolConfigurationUpdate,
+	ToolResultCapOverride,
+	ToolResultCapSettings,
+	ToolResultTruncatedEvent,
+	ToolResultTruncateEffect,
+];
+const _sessionTypeChecks: SessionTypeChecks | undefined = undefined;
+void [
+	signal,
+	json,
+	observe,
+	appendToolResultNote,
+	capToolResultContent,
+	createConversationViewPublisher,
+	DEFAULT_TOOL_RESULT_CAP_SETTINGS,
+	estimateCjkAwareTextTokens,
+	estimateCjkAwareTokens,
+	measureToolResultContent,
+	resolveCompactionReasoning,
+	resolveToolResultCapSettings,
+	reduceSessionSnapshot,
+	subpathReduceSessionSnapshot,
+	buildContextEntries,
+	buildSessionContext,
+	inspectJsonlSessionFile,
+	isContextMessage,
+	sessionEntryToContextMessages,
+	resolveOperationReplyEntry,
+	isOperationReplyEntry,
+	scanJsonlSessionMessages,
+	withModelTelemetry,
+	sessionBuildContextEntries,
+	sessionBuildSessionContext,
+	sessionInspectJsonlSessionFile,
+	sessionIsContextMessage,
+	sessionEntryToMessages,
+	sessionResolveOperationReplyEntry,
+	sessionIsOperationReplyEntry,
+	sessionScanJsonlSessionMessages,
+	_sessionTypeChecks,
+];
 `);
 	writeFileSync(join(consumer, "tsconfig.json"), JSON.stringify({
 		compilerOptions: {
@@ -89,6 +216,9 @@ let harness;
 try {
   ({ harness } = await AgentHarness.create({ session, models, model: faux.getModel() }, BACKGROUND_CONTEXT));
   const lane = await harness.lane("main", BACKGROUND_CONTEXT);
+  const watch = await harness.watchSession(BACKGROUND_CONTEXT);
+  assert.equal(watch.snapshot.lanes.length, 1);
+  watch.unsubscribe();
   const result = await lane.prompt("hello", undefined, BACKGROUND_CONTEXT);
   assert.ok(result.ok);
   assert.equal(result.value.status, "completed");

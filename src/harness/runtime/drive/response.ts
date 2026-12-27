@@ -312,6 +312,7 @@ export async function publishResponse<TContext extends object | undefined>(
 				} else {
 					settled = {
 						...scope,
+						completedTurns: (current.completedTurns ?? 0) + 1,
 						at: "checkpoint",
 						continuation: { kind: "may_finish", includeFinalAssistant: true },
 						triggerEntryId: responseEntryId,

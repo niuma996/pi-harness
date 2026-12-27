@@ -1,7 +1,7 @@
 import { uuidv7 } from "@earendil-works/pi-ai/utils/uuid";
 import type { Context } from "../context.ts";
 import { InMemoryStorageState } from "./in-memory-storage-state.ts";
-import { StorageBackedSession } from "./session.ts";
+import { ReadOnlyStorageSession, StorageBackedSession } from "./session.ts";
 import type {
 	Branch,
 	CommitResult,
@@ -11,8 +11,14 @@ import type {
 	EntryStructure,
 	ForkOptions,
 	IdGenerator,
+	ReadOnlySession,
+	ScannedSessionMessage,
 	Session,
 	SessionCreateOptions,
+	SessionInspectOptions,
+	SessionInspectResult,
+	SessionListOptions,
+	SessionMessageScanOptions,
 	SessionMetadata,
 	SessionMutation,
 	SessionMutationCallback,
@@ -24,7 +30,14 @@ import type {
 	UsageScan,
 	Write,
 } from "./types.ts";
-import type { ListElement, ListReadOptions, StoredValue, Value, ValueList } from "./values.ts";
+import {
+	type ListElement,
+	type ListReadOptions,
+	type StoredValue,
+	sessionName,
+	type Value,
+	type ValueList,
+} from "./values.ts";
 
 export interface MemoryStorageOptions {
 	now?: () => number;
@@ -106,6 +119,21 @@ export class MemoryStorage implements Storage {
 	getStats(_context: Context): Promise<SessionStats> {
 		if (this.state !== "open") return Promise.reject(new Error("MemoryStorage is closed"));
 		return Promise.resolve(this.storageState.getStats());
+	}
+
+	/** Construct an isolated point-in-time read-only snapshot at one serialized boundary between commits. */
+	snapshot(): Promise<MemoryStorage> {
+		if (this.state !== "open") return Promise.reject(new Error("MemoryStorage is closed"));
+		const result = this.commitQueue.then(() => {
+			const copy = new MemoryStorage({ now: this.now });
+			copy.storageState = this.storageState.clone();
+			return copy;
+		});
+		this.commitQueue = result.then(
+			() => undefined,
+			() => undefined,
+		);
+		return result;
 	}
 
 	/** Construct a destination storage at one serialized boundary between source commits. */
@@ -331,7 +359,7 @@ class MemorySessionFacade implements Session {
 	}
 }
 
-export class MemorySessionRepo implements SessionRepo {
+export class MemorySessionRepo implements SessionRepo<SessionMetadata, SessionCreateOptions, SessionListOptions> {
 	private readonly now: () => number;
 	private readonly sessions = new Map<string, MemorySessionRecord>();
 	private readonly pendingIds = new Set<string>();
@@ -356,6 +384,15 @@ export class MemorySessionRepo implements SessionRepo {
 		const storage = new MemoryStorage({ now: this.now });
 		const session = new StorageBackedSession(metadata, storage);
 		try {
+			const initialWrites = options.initialValues ? [...options.initialValues] : [];
+			for (const write of initialWrites) {
+				if (write.kind !== "value" || write.op !== "set") {
+					throw new TypeError("initialValues entries must be value set writes");
+				}
+			}
+			if (initialWrites.length > 0) {
+				await storage.commit(initialWrites, context);
+			}
 			const record: MemorySessionRecord = {
 				metadata,
 				storage,
@@ -383,9 +420,94 @@ export class MemorySessionRepo implements SessionRepo {
 		return Promise.resolve(this.openRecord(record));
 	}
 
-	list(_options: undefined, _context: Context): Promise<SessionMetadata[]> {
+	async openReadOnly(metadata: SessionMetadata, context: Context): Promise<ReadOnlySession> {
 		this.assertOpen();
-		return Promise.resolve([...this.sessions.values()].map(({ metadata }) => metadata));
+		const record = this.sessions.get(metadata.id);
+		if (record === undefined) throw new Error(`Unknown session: ${metadata.id}`);
+		const snapshot = await record.storage.snapshot();
+		const readOnlyStorage: Storage = {
+			commit: () => Promise.reject(new Error("MemoryStorage read-only view cannot commit")),
+			getEntries: (ids, ctx) => snapshot.getEntries(ids, ctx),
+			getValue: (address, ctx) => snapshot.getValue(address, ctx),
+			scanValues: (prefix, ctx) => snapshot.scanValues(prefix, ctx),
+			readList: (address, options, ctx) => snapshot.readList(address, options, ctx),
+			scanBranch: (query, ctx) => snapshot.scanBranch(query, ctx),
+			scanBranchStructure: (query, ctx) => snapshot.scanBranchStructure(query, ctx),
+			scanEntries: (query, ctx) => snapshot.scanEntries(query, ctx),
+			scanUsage: (query, ctx) => snapshot.scanUsage(query, ctx),
+			getStats: (ctx) => snapshot.getStats(ctx),
+			close: () => snapshot.close(context),
+		};
+		return new ReadOnlyStorageSession(record.metadata, readOnlyStorage);
+	}
+
+	async inspect(
+		metadata: SessionMetadata,
+		options: SessionInspectOptions | undefined,
+		context: Context,
+	): Promise<SessionInspectResult> {
+		this.assertOpen();
+		const record = this.sessions.get(metadata.id);
+		if (record === undefined) throw new Error(`Unknown session: ${metadata.id}`);
+		const name = (await record.storage.getValue(sessionName, context))?.value;
+		const values = new Map<string, unknown>();
+		for (const address of options?.values ?? []) {
+			const stored = await record.storage.getValue(address, context);
+			if (stored !== undefined) values.set(`${address.namespace}\u0000${address.key}`, stored.value);
+		}
+		let activityAt: number | undefined;
+		let messageCount: number | undefined;
+		if (options?.includeMessageStats === true) {
+			const entries = await record.storage.scanEntries({ type: "message", order: "asc" }, context);
+			messageCount = entries.length;
+			for (const entry of entries) {
+				if (entry.type === "message") {
+					activityAt = activityAt === undefined ? entry.timestamp : Math.max(activityAt, entry.timestamp);
+				}
+			}
+		}
+		return {
+			metadata: record.metadata,
+			format: "v4",
+			name,
+			truncatedTail: false,
+			...(options?.checkIntegrity === true ? { malformedLineCount: 0 } : {}),
+			...(options?.includeMessageStats === true ? { activityAt, messageCount } : {}),
+			getValue<T>(address: Value<T>): T | undefined {
+				return values.get(`${address.namespace}\u0000${address.key}`) as T | undefined;
+			},
+		};
+	}
+
+	async scanMessages(
+		metadata: SessionMetadata,
+		options: SessionMessageScanOptions | undefined,
+		context: Context,
+	): Promise<ScannedSessionMessage[]> {
+		this.assertOpen();
+		const record = this.sessions.get(metadata.id);
+		if (record === undefined) throw new Error(`Unknown session: ${metadata.id}`);
+		const entries = await record.storage.scanEntries({ type: "message", order: "asc" }, context);
+		const roleFilter = options?.role;
+		const out: ScannedSessionMessage[] = [];
+		for (const entry of entries) {
+			if (entry.type !== "message") continue;
+			if (roleFilter !== undefined && entry.message.role !== roleFilter) continue;
+			out.push({ timestamp: entry.timestamp, message: entry.message });
+		}
+		return out.sort((left, right) => left.timestamp - right.timestamp);
+	}
+
+	list(options: SessionListOptions | undefined, _context: Context): Promise<SessionMetadata[]> {
+		this.assertOpen();
+		const parentFilter = options?.parentSessionId;
+		const list = [...this.sessions.values()].map(({ metadata }) => metadata);
+		if (parentFilter === undefined) return Promise.resolve(list);
+		return Promise.resolve(
+			list.filter((entry) =>
+				parentFilter === null ? entry.parentSessionId === undefined : entry.parentSessionId === parentFilter,
+			),
+		);
 	}
 
 	async delete(metadata: SessionMetadata, context: Context): Promise<void> {

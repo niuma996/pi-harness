@@ -20,6 +20,7 @@ import {
 	planBoundaryInbox,
 } from "./boundary.ts";
 import { prepareCompactionThreshold } from "./structural.ts";
+import { operationCleanupWrites, operationResultRecord } from "./terminal.ts";
 
 /** Consume before_run and commit the initial checkpoint. */
 export async function startRun<TContext extends object | undefined>(
@@ -91,17 +92,62 @@ export async function startRun<TContext extends object | undefined>(
 	return result.kind === "cancel_requested" ? { kind: "continue" } : result.value;
 }
 
+function isAtMaxTurns(state: { settings: { maxTurns?: number }; completedTurns?: number }): boolean {
+	return state.settings.maxTurns !== undefined && (state.completedTurns ?? 0) >= state.settings.maxTurns;
+}
+
 /** Advance one durable run boundary with at most one commit. */
 export async function runCheckpoint<TContext extends object | undefined>(
 	lane: Lane<TContext>,
 	drive: Drive,
 	run: CheckpointOperation,
 ): Promise<ProcedureResult> {
-	const threshold = await prepareCompactionThreshold(lane, drive, run);
+	const threshold = isAtMaxTurns(run)
+		? ({ kind: "result", value: undefined } as const)
+		: await prepareCompactionThreshold(lane, drive, run);
 	if (threshold.kind === "cancel_requested") return { kind: "continue" };
 	const planned = await lane.continueOperation<CheckpointOperation, ProcedureResult | BoundaryFinishPending>(
 		run,
-		async (state, current, _meta, reader) => {
+		async (state, current, meta, reader) => {
+			const finishMaxTurns = async () => {
+				if (state.tipId === null) throw new SessionInvariantError("Completed run has no tip");
+				const record = {
+					...operationResultRecord(meta, "completed", state.tipId),
+					maxTurnsReached: true as const,
+				};
+				const cleanup = await operationCleanupWrites(reader, drive.operationId, current, drive.context);
+				return {
+					kind: "finish" as const,
+					writes: cleanup,
+					record,
+					materialize: () => ({ kind: "settled", outcome: record }) as const,
+					events: () => [
+						{
+							type: "run_end" as const,
+							lane: lane.name,
+							runId: drive.operationId,
+							status: "completed" as const,
+							maxTurnsReached: true as const,
+							fromTipId: meta.sourceTipId,
+							tipId: state.tipId,
+							endedAt: record.endedAt,
+						},
+					],
+				};
+			};
+			if (isAtMaxTurns(current)) {
+				if (current.continuation.kind === "need_assistant") {
+					return finishMaxTurns();
+				}
+				const placement = await planBoundaryInbox(lane, drive, state, current, reader, state.tipId, true);
+				if (placement.triggerEntryId !== undefined) {
+					return finishMaxTurns();
+				}
+				return {
+					kind: "return",
+					result: { kind: "finish_pending", entryIds: placement.entries.map((entry) => entry.id) } as const,
+				};
+			}
 			const placement = await planBoundaryInbox(
 				lane,
 				drive,

@@ -50,6 +50,7 @@ export class JsonlStorage implements Storage {
 	private readonly path: string;
 	private readonly now: () => number;
 	private readonly fsync: boolean;
+	private readonly readOnly: boolean;
 	readonly header: JsonlStorageHeader;
 	private backing: JsonlBacking;
 	private readonly storageState = new InMemoryStorageState();
@@ -58,11 +59,17 @@ export class JsonlStorage implements Storage {
 	private closePromise: Promise<void> | undefined;
 	private poisonError: JsonlStoragePoisonedError | undefined;
 
-	private constructor(options: JsonlStorageOptions, header: JsonlStorageHeader, backing: JsonlBacking) {
+	private constructor(
+		options: JsonlStorageOptions,
+		header: JsonlStorageHeader,
+		backing: JsonlBacking,
+		readOnly = false,
+	) {
 		this.fileSystem = options.fileSystem;
 		this.path = options.path;
 		this.now = options.now ?? Date.now;
 		this.fsync = options.fsync === true;
+		this.readOnly = readOnly;
 		this.header = header;
 		this.backing = backing;
 	}
@@ -90,6 +97,19 @@ export class JsonlStorage implements Storage {
 	}
 
 	static async open(options: JsonlStorageOptions, context: Context): Promise<JsonlStorage> {
+		return JsonlStorage.openInternal(options, context, false);
+	}
+
+	/** Open a JSONL session strictly read-only without repairing torn tails or upgrading legacy v3 files. */
+	static async openReadOnly(options: JsonlStorageOptions, context: Context): Promise<JsonlStorage> {
+		return JsonlStorage.openInternal(options, context, true);
+	}
+
+	private static async openInternal(
+		options: JsonlStorageOptions,
+		context: Context,
+		readOnly: boolean,
+	): Promise<JsonlStorage> {
 		const reader = fileValue(
 			await options.fileSystem.openTextLineReader(options.path, context),
 			`Failed to read JSONL storage ${options.path}`,
@@ -104,9 +124,9 @@ export class JsonlStorage implements Storage {
 			const parsed = await readJsonlHeader(reader, options.path, context);
 			if (parsed.format === "v3-legacy") {
 				await closeReader();
-				return await JsonlStorage.openLegacyV3(options, context);
+				return await JsonlStorage.openLegacyV3(options, context, readOnly);
 			}
-			return await JsonlStorage.openV4(options, parsed.header, reader, closeReader, context);
+			return await JsonlStorage.openV4(options, parsed.header, reader, closeReader, context, readOnly);
 		} finally {
 			await closeReader();
 		}
@@ -118,11 +138,12 @@ export class JsonlStorage implements Storage {
 		reader: TextLineReader,
 		closeReader: () => Promise<void>,
 		context: Context,
+		readOnly: boolean,
 	): Promise<JsonlStorage> {
 		if (header.storageVersion !== JSONL_STORAGE_VERSION) {
 			throw new Error(`Session ${header.id} uses unsupported storage version ${header.storageVersion}`);
 		}
-		const storage = new JsonlStorage(options, header, { kind: "v4" });
+		const storage = new JsonlStorage(options, header, { kind: "v4" }, readOnly);
 		let lineNumber = 1;
 		let torn = false;
 		while (true) {
@@ -143,7 +164,7 @@ export class JsonlStorage implements Storage {
 			}
 		}
 		if (header.nextSeq !== undefined) storage.storageState.advanceNextSeq(header.nextSeq);
-		if (torn) {
+		if (torn && !readOnly) {
 			// Close the scanning reader before replacing the file: Windows refuses to rename
 			// over an open path. open()'s finally block closes through the same idempotent helper.
 			await closeReader();
@@ -199,9 +220,18 @@ export class JsonlStorage implements Storage {
 		}
 	}
 
-	private static async openLegacyV3(options: JsonlStorageOptions, context: Context): Promise<JsonlStorage> {
+	private static async openLegacyV3(
+		options: JsonlStorageOptions,
+		context: Context,
+		readOnly = false,
+	): Promise<JsonlStorage> {
 		const source = await LegacyV3Source.read(options.fileSystem, options.path, context);
-		const storage = new JsonlStorage(options, { ...source.header, nextSeq: source.nextSeq }, { kind: "v3", source });
+		const storage = new JsonlStorage(
+			options,
+			{ ...source.header, nextSeq: source.nextSeq },
+			{ kind: "v3", source },
+			readOnly,
+		);
 		for await (const write of source.writes(context)) storage.replayCommitted([write]);
 		return storage;
 	}
@@ -213,6 +243,7 @@ export class JsonlStorage implements Storage {
 
 	async commit(writes: Write[], context: Context): Promise<CommitResult> {
 		this.assertUsable();
+		if (this.readOnly) throw new Error("JsonlStorage is read-only");
 		const result = this.commitQueue.then(() => this.applyCommit(writes, context));
 		this.commitQueue = result.then(
 			() => undefined,

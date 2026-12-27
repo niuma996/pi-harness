@@ -1,5 +1,5 @@
 import type { FileSystem } from "../../types.ts";
-import type { SessionCreateOptions, SessionMetadata } from "../types.ts";
+import type { SessionCreateOptions, SessionListOptions, SessionMetadata } from "../types.ts";
 
 export const JSONL_FORMAT_VERSION = 4;
 export const JSONL_STORAGE_VERSION = 1;
@@ -36,7 +36,7 @@ export interface JsonlSessionCreateOptions extends SessionCreateOptions {
 	cwd: string;
 }
 
-export interface JsonlSessionListOptions {
+export interface JsonlSessionListOptions extends SessionListOptions {
 	cwd?: string;
 }
 

@@ -971,22 +971,24 @@ describe("runtime structural drive", () => {
 			outcome: { operationId, kind: "compaction", status: "completed" },
 		});
 		const attempts = fixture.storage.getCommitAttempts();
-		const requestIndices = attempts.flatMap((writes) =>
-			writes.flatMap((write) =>
-				write.kind === "value" &&
-				write.op === "set" &&
-				write.namespace === "pi.op.state" &&
-				typeof write.value === "object" &&
-				write.value !== null &&
-				"request" in write.value &&
-				typeof write.value.request === "object" &&
-				write.value.request !== null &&
-				"index" in write.value.request &&
-				typeof write.value.request.index === "number"
-					? [write.value.request.index]
-					: [],
-			),
-		);
+		const requestIndices = attempts
+			.filter((writes) => !writes.some((write) => write.kind === "usage"))
+			.flatMap((writes) =>
+				writes.flatMap((write) =>
+					write.kind === "value" &&
+					write.op === "set" &&
+					write.namespace === "pi.op.state" &&
+					typeof write.value === "object" &&
+					write.value !== null &&
+					"request" in write.value &&
+					typeof write.value.request === "object" &&
+					write.value.request !== null &&
+					"index" in write.value.request &&
+					typeof write.value.request.index === "number"
+						? [write.value.request.index]
+						: [],
+				),
+			);
 		expect(requestIndices).toEqual([0, 1]);
 		expect(attempts.flat().filter((write) => write.kind === "usage")).toHaveLength(2);
 		expect(
@@ -996,6 +998,156 @@ describe("runtime structural drive", () => {
 			fixture.events.some((event) => ["message_start", "message_update", "message_end"].includes(event.type)),
 		).toBe(false);
 		expect(fixture.events.filter((event) => event.type === "usage")).toHaveLength(2);
+	});
+
+	it("retries split-turn compaction when one branch hits a retryable error before the other succeeds", async () => {
+		const fixture = await createFixture();
+		const ready = summaryReady(runScope(), standaloneCompactionTask(), fixture.configuration);
+		await installOperation(
+			fixture,
+			ready,
+			{ kind: "compaction" },
+			{
+				entries: [{ id: "tip", parentId: null, type: "message", message: user("history") }],
+				preparation: {
+					taskId: "task",
+					value: compactionPreparation({ isSplitTurn: true, turnPrefixMessages: [user("turn prefix")] }),
+				},
+			},
+		);
+		const releaseSuccess = deferred();
+		fixture.faux.setResponses([
+			async () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "429 rate limit exceeded" }),
+			async () => {
+				await releaseSuccess.promise;
+				return fauxAssistantMessage("turn prefix summary");
+			},
+		]);
+
+		const running = runStructuralGeneration(fixture.lane, fixture.drive, ready);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		releaseSuccess.resolve();
+
+		expect(await running).toEqual({ kind: "continue" });
+		const state = currentState(fixture);
+		expect(state.at).toBe("summary.retry_wait");
+	});
+
+	it.each([
+		{ name: "non-retryable finishes first", nonRetryableFirst: true },
+		{ name: "retryable finishes first", nonRetryableFirst: false },
+	])("fails split-turn compaction permanently when retryable and non-retryable errors occur ($name)", async ({ nonRetryableFirst }) => {
+		const fixture = await createFixture();
+		const ready = summaryReady(runScope(), standaloneCompactionTask(), fixture.configuration);
+		await installOperation(
+			fixture,
+			ready,
+			{ kind: "compaction" },
+			{
+				entries: [{ id: "tip", parentId: null, type: "message", message: user("history") }],
+				preparation: {
+					taskId: "task",
+					value: compactionPreparation({ isSplitTurn: true, turnPrefixMessages: [user("turn prefix")] }),
+				},
+			},
+		);
+		const releaseSecond = deferred();
+		const responses = nonRetryableFirst
+			? [
+					async () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "400 invalid_request_error" }),
+					async () => {
+						await releaseSecond.promise;
+						return fauxAssistantMessage("", { stopReason: "error", errorMessage: "429 rate limit exceeded" });
+					},
+				]
+			: [
+					async () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "429 rate limit exceeded" }),
+					async () => {
+						await releaseSecond.promise;
+						return fauxAssistantMessage("", { stopReason: "error", errorMessage: "400 invalid_request_error" });
+					},
+				];
+		fixture.faux.setResponses(responses);
+
+		const running = runStructuralGeneration(fixture.lane, fixture.drive, ready);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		releaseSecond.resolve();
+
+		expect(await running).toMatchObject({
+			kind: "settled",
+			outcome: { operationId, kind: "compaction", status: "failed" },
+		});
+		expect(fixture.lane.state.operation).toBeNull();
+	});
+
+	it("clears persisted request slot when split-turn nested requests complete out of order", async () => {
+		const fixture = await createFixture();
+		const ready = summaryReady(runScope(), standaloneCompactionTask(), fixture.configuration);
+		await installOperation(
+			fixture,
+			ready,
+			{ kind: "compaction" },
+			{
+				entries: [{ id: "tip", parentId: null, type: "message", message: user("history") }],
+				preparation: {
+					taskId: "task",
+					value: compactionPreparation({ isSplitTurn: true, turnPrefixMessages: [user("turn prefix")] }),
+				},
+			},
+		);
+		const releaseFirst = deferred();
+		let secondFinished = false;
+		const bothStarted = deferred();
+		let startedCount = 0;
+		fixture.faux.setResponses([
+			async () => {
+				if (++startedCount === 2) bothStarted.resolve();
+				await releaseFirst.promise;
+				return fauxAssistantMessage("history summary");
+			},
+			async () => {
+				if (++startedCount === 2) bothStarted.resolve();
+				await bothStarted.promise;
+				secondFinished = true;
+				return fauxAssistantMessage("turn prefix summary");
+			},
+		]);
+
+		const running = runStructuralGeneration(fixture.lane, fixture.drive, ready);
+		await bothStarted.promise;
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		expect(secondFinished).toBe(true);
+		releaseFirst.resolve();
+
+		expect(await running).toMatchObject({
+			kind: "settled",
+			outcome: { operationId, kind: "compaction", status: "completed" },
+		});
+		const stateCommits = fixture.storage
+			.getCommitAttempts()
+			.flatMap((writes) =>
+				writes.flatMap((write) =>
+					write.kind === "value" &&
+					write.op === "set" &&
+					write.namespace === "pi.op.state" &&
+					typeof write.value === "object" &&
+					write.value !== null &&
+					"at" in write.value &&
+					write.value.at === "summary.effect_pending" &&
+					"usageIds" in write.value &&
+					Array.isArray(write.value.usageIds)
+						? [
+								write.value as {
+									request?: { index: number; usageId: string };
+									usageIds: string[];
+								},
+							]
+						: [],
+				),
+			);
+		const finalPending = stateCommits.at(-1)!;
+		expect(finalPending.usageIds).toHaveLength(2);
+		expect(finalPending.request).toBeUndefined();
 	});
 
 	it("preserves the overflow recovery bound when compaction resumes generation", async () => {

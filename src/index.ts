@@ -53,28 +53,44 @@ export {
 	prepareBranchEntries,
 } from "./harness/compaction/branch-summarization.ts";
 export {
+	type CompactGenerationOptions,
 	type CompactionPreparation,
+	type CompactionPrompts,
 	type CompactionSettings,
 	type CompactResult,
 	calculateContextTokens,
 	compact,
+	compactWithRequest,
 	DEFAULT_COMPACTION_SETTINGS,
+	estimateCjkAwareTextTokens,
+	estimateCjkAwareTokens,
 	estimateContextTokens,
+	estimateTextTokens,
 	estimateTokens,
 	findCutPoint,
 	findTurnStartIndex,
 	generateSummary,
+	generateSummaryWithRequest,
 	generateSummaryWithUsage,
 	getLastAssistantUsage,
 	prepareCompaction,
+	resolveCompactionReasoning,
+	type SummaryGenerationOptions,
 	serializeConversation,
 	shouldCompact,
+	type TokenEstimator,
+	type TokenEstimatorMode,
 } from "./harness/compaction/compaction.ts";
 export * from "./harness/context.ts";
+export { withModelTelemetry } from "./harness/execution/model-telemetry.ts";
 export * from "./harness/messages.ts";
 export * from "./harness/prompt-templates.ts";
 export * from "./harness/result.ts";
-export { type LaneSnapshotReduction, reduceLaneSnapshot } from "./harness/runtime/reducer.ts";
+export {
+	type LaneSnapshotReduction,
+	reduceLaneSnapshot,
+	reduceSessionSnapshot,
+} from "./harness/runtime/reducer.ts";
 export * from "./harness/session/index.ts";
 export * from "./harness/skills.ts";
 export * from "./harness/system-prompt.ts";
@@ -145,6 +161,19 @@ export {
 } from "./harness/types.ts";
 export { applyShellOutputUpdate } from "./harness/utils/output-capture.ts";
 export * from "./harness/utils/shell-output.ts";
+export {
+	appendToolResultNote,
+	capToolResultContent,
+	DEFAULT_TOOL_RESULT_CAP_SETTINGS,
+	measureToolResultContent,
+	resolveToolResultCapSettings,
+	type ToolResultCapOverride,
+	type ToolResultCapResult,
+	type ToolResultCapSettings,
+	type ToolResultMeasurement,
+	type ToolResultTruncatedEvent,
+	type ToolResultTruncateEffect,
+} from "./harness/utils/tool-result-cap.ts";
 export * from "./harness/utils/truncate.ts";
 export * from "./proxy.ts";
 export * from "./search/index.ts";

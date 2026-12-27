@@ -325,6 +325,9 @@ async function publishStructuralOutcome<TContext extends object | undefined>(
 						reason: compactionReason(current.task),
 						status: "completed",
 						entryId: outcome.resultEntryId,
+						tokensBefore: outcome.result.tokensBefore,
+						summaryChars: outcome.result.summary.length,
+						fromHook: outcome.fromHook,
 						endedAt: terminalCompactionEndedAt ?? commit.timestamp,
 					},
 				]);
@@ -730,6 +733,7 @@ async function publishNestedRequestIntent<TContext extends object | undefined>(
 	effect: SummaryEffectPendingOperation,
 	index: number,
 	usageId: string,
+	inFlightRequests: Map<string, number>,
 ): Promise<ContinueOperationResult<SummaryEffectPendingOperation>> {
 	return lane.continueOperation(
 		effect,
@@ -739,7 +743,10 @@ async function publishNestedRequestIntent<TContext extends object | undefined>(
 				kind: "commit",
 				writes: [],
 				operationState: next,
-				materialize: () => next,
+				materialize: () => {
+					inFlightRequests.set(usageId, index);
+					return next;
+				},
 			};
 		},
 		drive.context,
@@ -752,18 +759,32 @@ async function publishNestedRequestOutcome<TContext extends object | undefined>(
 	effect: SummaryEffectPendingOperation,
 	usageId: string,
 	response: AssistantMessage,
+	inFlightRequests: Map<string, number>,
 ): Promise<void> {
 	await lane.settleOperation(
 		effect,
 		(_state, current) => {
 			const next = { ...current, usageIds: [...current.usageIds, usageId] };
-			delete next.request;
+			if (current.request?.usageId === usageId) {
+				let remaining: [string, number] | undefined;
+				for (const entry of inFlightRequests) {
+					if (entry[0] !== usageId) {
+						remaining = entry;
+						break;
+					}
+				}
+				if (remaining !== undefined) next.request = { index: remaining[1], usageId: remaining[0] };
+				else delete next.request;
+			}
 			const row: Omit<UsageRow, "seq"> = { id: usageId, usage: response.usage, adjustment: false };
 			return {
 				kind: "commit",
 				writes: [insertUsage(row)],
 				operationState: next,
-				materialize: () => undefined,
+				materialize: () => {
+					inFlightRequests.delete(usageId);
+					return undefined;
+				},
 				events: (commit) => [usageEvent(row, 0, commit, lane.name)],
 			};
 		},
@@ -800,13 +821,14 @@ async function performStructuralAttempt<TContext extends object | undefined>(
 	model: Model<Api>,
 	preparation: CompactionPreparation | BranchPreparation,
 ): Promise<
-	| { kind: "compaction"; result: CompactResult; retryable: boolean }
-	| { kind: "branch_summary"; result: BranchSummaryResult; retryable: boolean }
+	| { kind: "compaction"; result: CompactResult }
+	| { kind: "branch_summary"; result: BranchSummaryResult }
 	| { kind: "error"; error: OperationError; retryable: boolean }
 	| { kind: "cancel_requested" }
 > {
 	let requestIndex = 0;
-	let lastResponse: AssistantMessage | undefined;
+	const failedResponses: AssistantMessage[] = [];
+	const inFlightRequests = new Map<string, number>();
 	const request: SummaryRequest = async (aiContext, options, requestContext) => {
 		const baseOptions: AgentHarnessStreamOptions = { ...effect.summaryContext.streamOptions, deferred: false };
 		const beforeRequest = await lane.hooks
@@ -834,9 +856,16 @@ async function performStructuralAttempt<TContext extends object | undefined>(
 				: applyStreamOptionsPatch(baseOptions, beforeRequest.streamOptions)),
 			deferred: false as const,
 		};
+		const currentRequestIndex = requestIndex++;
 		const usageId = lane.session.idGenerator.next();
-		const intent = await publishNestedRequestIntent(lane, drive, effect, requestIndex, usageId);
-		requestIndex += 1;
+		const intent = await publishNestedRequestIntent(
+			lane,
+			drive,
+			effect,
+			currentRequestIndex,
+			usageId,
+			inFlightRequests,
+		);
 		if (intent.kind === "cancel_requested") throw new StructuralCancelled();
 		const admittedContext = withAbortSignal(drive.gate.signal, requestContext);
 		let response: AssistantMessage;
@@ -857,12 +886,15 @@ async function performStructuralAttempt<TContext extends object | undefined>(
 				),
 			);
 		} catch (error) {
+			inFlightRequests.delete(usageId);
 			if (!(error instanceof AbortRequested)) throw error;
 			await error.cancellation;
 			throw new StructuralCancelled();
 		}
-		lastResponse = response;
-		await publishNestedRequestOutcome(lane, drive, intent.value, usageId, response);
+		if (response.stopReason === "error" || response.stopReason === "aborted") {
+			failedResponses.push(response);
+		}
+		await publishNestedRequestOutcome(lane, drive, intent.value, usageId, response, inFlightRequests);
 		return response;
 	};
 
@@ -871,12 +903,15 @@ async function performStructuralAttempt<TContext extends object | undefined>(
 			if (!("messagesToSummarize" in preparation)) {
 				throw new SessionInvariantError("Compaction summary has invalid durable preparation");
 			}
+			const { compactionPrompts: prompts, compactionReasoningMode: reasoningMode } = lane.readConfig();
 			const result = await compactWithRequest(
 				preparation,
 				{
 					model,
 					customInstructions: effect.task.customInstructions,
 					thinkingLevel: effect.summaryContext.configuration.thinkingLevel,
+					...(reasoningMode === undefined ? {} : { reasoningMode }),
+					...(prompts === undefined ? {} : { prompts }),
 				},
 				request,
 				drive.context,
@@ -885,13 +920,12 @@ async function performStructuralAttempt<TContext extends object | undefined>(
 				return {
 					kind: "error",
 					error: operationError(result.error.code, result.error.message),
-					retryable: lastResponse !== undefined && isRetryableAssistantError(lastResponse),
+					retryable: failedResponses.length > 0 && failedResponses.every(isRetryableAssistantError),
 				};
 			}
 			return {
 				kind: "compaction",
 				result: result.value,
-				retryable: lastResponse !== undefined && isRetryableAssistantError(lastResponse),
 			};
 		}
 
@@ -908,13 +942,12 @@ async function performStructuralAttempt<TContext extends object | undefined>(
 			return {
 				kind: "error",
 				error: operationError(result.error.code, result.error.message),
-				retryable: lastResponse !== undefined && isRetryableAssistantError(lastResponse),
+				retryable: failedResponses.length > 0 && failedResponses.every(isRetryableAssistantError),
 			};
 		}
 		return {
 			kind: "branch_summary",
 			result: result.value,
-			retryable: lastResponse !== undefined && isRetryableAssistantError(lastResponse),
 		};
 	} catch (error) {
 		if (error instanceof StructuralCancelled) return { kind: "cancel_requested" };
@@ -1177,8 +1210,9 @@ export async function prepareOverflowCompaction<TContext extends object | undefi
 		selected.turnPrefixMessages.length === 0 &&
 		selected.retainedTail.length > 0
 	) {
+		const estimator = generation.settings.compaction.tokenEstimator ?? "default";
 		const compactableTokens = selected.retainedTail.reduce(
-			(sum, message) => sum + estimateTokens(message),
+			(sum, message) => sum + estimateTokens(message, estimator),
 			0,
 		);
 		const adaptiveKeep = Math.max(1, Math.floor(compactableTokens * OVERFLOW_KEEP_RATIO));

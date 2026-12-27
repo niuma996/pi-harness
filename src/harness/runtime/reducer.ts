@@ -1,4 +1,4 @@
-import type { HarnessEvent, LaneSnapshot, LaneWatchEvent } from "../agent-harness.ts";
+import type { HarnessEvent, LaneInfo, LaneSnapshot, LaneWatchEvent, SessionSnapshot } from "../agent-harness.ts";
 import type { OperationResultRecord } from "../session/types.ts";
 
 export type LaneSnapshotReduction = "rebase" | undefined;
@@ -165,6 +165,8 @@ export function reduceLaneSnapshot(
 		case "queue_update":
 			snapshot.queues = event.queues;
 			return;
+		case "queue_item_settled":
+			return;
 		case "usage":
 			snapshot.stats.usage = event.totals;
 			return;
@@ -189,6 +191,7 @@ export function reduceLaneSnapshot(
 				operationId: event.runId,
 				kind: "run",
 				status: event.status,
+				...(event.status === "completed" && event.maxTurnsReached ? { maxTurnsReached: true as const } : {}),
 				...(event.status === "failed" ? { error: event.error } : {}),
 				fromTipId: event.fromTipId,
 				tipId: event.tipId,
@@ -227,6 +230,82 @@ export function reduceLaneSnapshot(
 		case "turn_end":
 		case "value_update":
 		case "lane_created":
+			return;
+	}
+}
+
+function findOrCreateSessionLane(snapshot: SessionSnapshot, name: string): LaneInfo {
+	let lane = snapshot.lanes.find((candidate) => candidate.name === name);
+	if (lane === undefined) {
+		lane = { name, tipId: null, operation: null };
+		snapshot.lanes.push(lane);
+	}
+	return lane;
+}
+
+/** Apply one harness event to a mutable session overview snapshot. */
+export function reduceSessionSnapshot(snapshot: SessionSnapshot, event: HarnessEvent): void {
+	switch (event.type) {
+		case "fault":
+			snapshot.faulted = true;
+			return;
+		case "lane_created": {
+			if (!snapshot.lanes.some((candidate) => candidate.name === event.lane)) {
+				snapshot.lanes.push({ name: event.lane, tipId: event.at, operation: null });
+			}
+			return;
+		}
+		case "run_start": {
+			const lane = findOrCreateSessionLane(snapshot, event.lane);
+			lane.operation = { id: event.runId, kind: "run", startedAt: event.startedAt, status: "open" };
+			return;
+		}
+		case "compaction_start": {
+			const lane = findOrCreateSessionLane(snapshot, event.lane);
+			if (lane.operation === null) {
+				lane.operation = { id: event.runId, kind: "compaction", startedAt: event.startedAt, status: "open" };
+			}
+			return;
+		}
+		case "navigation_start": {
+			const lane = findOrCreateSessionLane(snapshot, event.lane);
+			lane.operation = { id: event.runId, kind: "navigation", startedAt: event.startedAt, status: "open" };
+			return;
+		}
+		case "operation_abort": {
+			const lane = snapshot.lanes.find((candidate) => candidate.name === event.lane);
+			if (lane?.operation?.id === event.operationId) lane.operation.status = "aborting";
+			return;
+		}
+		case "entry_added": {
+			const lane = findOrCreateSessionLane(snapshot, event.lane);
+			lane.tipId = event.entry.id;
+			return;
+		}
+		case "run_end": {
+			const lane = snapshot.lanes.find((candidate) => candidate.name === event.lane);
+			if (lane?.operation?.id === event.runId && lane.operation.kind === "run") {
+				lane.operation = null;
+				lane.tipId = event.tipId;
+			}
+			return;
+		}
+		case "compaction_end": {
+			const lane = snapshot.lanes.find((candidate) => candidate.name === event.lane);
+			if (lane?.operation?.id === event.runId && lane.operation.kind === "compaction") {
+				lane.operation = null;
+			}
+			return;
+		}
+		case "navigation_end": {
+			const lane = snapshot.lanes.find((candidate) => candidate.name === event.lane);
+			if (lane?.operation?.id === event.runId && lane.operation.kind === "navigation") {
+				lane.operation = null;
+				lane.tipId = event.tipId;
+			}
+			return;
+		}
+		default:
 			return;
 	}
 }

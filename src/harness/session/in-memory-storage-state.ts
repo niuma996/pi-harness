@@ -343,6 +343,28 @@ export class InMemoryStorageState {
 		return this.stats;
 	}
 
+	/** Create an isolated point-in-time deep copy for read-only snapshots. */
+	clone(): InMemoryStorageState {
+		const copy = new InMemoryStorageState();
+		for (const entry of this.entriesBySeq) {
+			const cloned = structuredClone(entry);
+			copy.entries.set(cloned.id, cloned);
+			copy.entriesBySeq.push(cloned);
+		}
+		for (const [key, stored] of this.scalarValues) {
+			copy.scalarValues.set(key, structuredClone(stored));
+		}
+		for (const [key, listSnapshot] of this.listValues) {
+			copy.listValues.set(key, structuredClone(listSnapshot));
+		}
+		for (const [id, row] of this.usage) {
+			copy.usage.set(id, structuredClone(row));
+		}
+		copy.stats = structuredClone(this.stats);
+		copy.nextSeq = this.nextSeq;
+		return copy;
+	}
+
 	getNextSeq(): number {
 		return this.nextSeq;
 	}

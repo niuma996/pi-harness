@@ -146,14 +146,36 @@ export async function completeSimpleWithRetries(
 	});
 }
 
-/** Compaction thresholds and retention settings. */
+/** Serializable token-estimation preset persisted in compaction settings. */
+export type TokenEstimatorMode = "default" | "cjk-aware";
+
+/** Custom token-estimation function for standalone helper calls. */
+export type TokenEstimator = (message: AgentMessage) => number;
+
+/** Optional prompt overrides for compaction summarization. */
+export interface CompactionPrompts {
+	systemPrompt?: string;
+	summarizationPrompt?: string;
+	updateSummarizationPrompt?: string;
+	turnPrefixSummarizationPrompt?: string;
+}
+
+/** Compaction thresholds and retention settings. Must remain strict-JSON-serializable. */
 export interface CompactionSettings {
 	/** Enable automatic compaction decisions. */
 	enabled: boolean;
-	/** Tokens reserved for summary prompt and output. */
+	/** Tokens reserved for summary prompt and output (and fallback trigger headroom). */
 	reserveTokens: number;
 	/** Approximate recent-context tokens to keep after compaction. */
 	keepRecentTokens: number;
+	/** Optional trigger ratio in (0, 1] of model contextWindow (takes precedence over reserveTokens headroom). */
+	thresholdRatio?: number;
+	/** Optional explicit trigger threshold in tokens (takes precedence over thresholdRatio and reserveTokens headroom). */
+	triggerTokens?: number;
+	/** Optional summary output budget cap in tokens (decouples output budget from trigger headroom). */
+	summaryMaxTokens?: number;
+	/** Optional token-estimation preset shared across estimation, cut-point selection, and trigger checks. */
+	tokenEstimator?: TokenEstimatorMode;
 }
 
 /** Default compaction settings used by the harness. */
@@ -215,13 +237,16 @@ function getLastAssistantUsageInfo(messages: AgentMessage[]): { usage: Usage; in
 }
 
 /** Estimate context tokens for messages using provider usage when available. */
-export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEstimate {
+export function estimateContextTokens(
+	messages: AgentMessage[],
+	estimator: TokenEstimatorMode | TokenEstimator = "default",
+): ContextUsageEstimate {
 	const usageInfo = getLastAssistantUsageInfo(messages);
 
 	if (!usageInfo) {
 		let estimated = 0;
 		for (const message of messages) {
-			estimated += estimateTokens(message);
+			estimated += estimateTokens(message, estimator);
 		}
 		return {
 			tokens: estimated,
@@ -234,7 +259,7 @@ export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEst
 	const usageTokens = calculateContextTokens(usageInfo.usage);
 	let trailingTokens = 0;
 	for (let i = usageInfo.index + 1; i < messages.length; i++) {
-		trailingTokens += estimateTokens(messages[i]);
+		trailingTokens += estimateTokens(messages[i], estimator);
 	}
 
 	return {
@@ -248,10 +273,87 @@ export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEst
 /** Return whether context usage exceeds the configured compaction threshold. */
 export function shouldCompact(contextTokens: number, contextWindow: number, settings: CompactionSettings): boolean {
 	if (!settings.enabled) return false;
+	if (settings.triggerTokens !== undefined) {
+		return contextTokens >= settings.triggerTokens;
+	}
+	if (settings.thresholdRatio !== undefined && contextWindow > 0) {
+		return contextTokens >= Math.floor(contextWindow * settings.thresholdRatio);
+	}
 	return contextTokens > contextWindow - settings.reserveTokens;
 }
 
 const ESTIMATED_IMAGE_CHARS = 4800;
+const ESTIMATED_IMAGE_TOKENS = 1200;
+const MIN_CHUNK_BUDGET_TOKENS = 8_000;
+const DEFAULT_CHUNK_BUDGET_TOKENS = 60_000;
+const CHUNK_WINDOW_RATIO = 0.6;
+
+/**
+ * Estimate token count for a string with CJK awareness.
+ * ASCII averages ~4 chars/token; non-ASCII (CJK, emoji, etc.) averages ~1.25 tokens/char.
+ */
+export function estimateCjkAwareTextTokens(text: string): number {
+	let ascii = 0;
+	let nonAscii = 0;
+	for (let i = 0; i < text.length; i += 1) {
+		if (text.charCodeAt(i) < 128) ascii += 1;
+		else nonAscii += 1;
+	}
+	return Math.ceil(ascii / 4 + nonAscii * 1.25);
+}
+
+/** Estimate token count for a string using the selected estimator preset. */
+export function estimateTextTokens(text: string, mode: TokenEstimatorMode = "default"): number {
+	return mode === "cjk-aware" ? estimateCjkAwareTextTokens(text) : Math.ceil(text.length / 4);
+}
+
+function estimateContentCjkTokens(content: string | Array<{ type: string; text?: string }>): number {
+	if (typeof content === "string") {
+		return estimateCjkAwareTextTokens(content);
+	}
+	let tokens = 0;
+	for (const block of content) {
+		if (block.type === "text" && block.text) {
+			tokens += estimateCjkAwareTextTokens(block.text);
+		} else if (block.type === "image") {
+			tokens += ESTIMATED_IMAGE_TOKENS;
+		}
+	}
+	return tokens;
+}
+
+/** Estimate token count for one message with CJK awareness. */
+export function estimateCjkAwareTokens(message: AgentMessage): number {
+	switch (message.role) {
+		case "user":
+			return estimateContentCjkTokens(
+				(message as { content: string | Array<{ type: string; text?: string }> }).content,
+			);
+		case "assistant": {
+			const assistant = message as AssistantMessage;
+			let tokens = 0;
+			for (const block of assistant.content) {
+				if (block.type === "text") {
+					tokens += estimateCjkAwareTextTokens(block.text);
+				} else if (block.type === "thinking") {
+					tokens += estimateCjkAwareTextTokens(block.thinking);
+				} else if (block.type === "toolCall") {
+					tokens += estimateCjkAwareTextTokens(block.name + safeJsonStringify(block.arguments));
+				}
+			}
+			return tokens;
+		}
+		case "custom":
+		case "toolResult":
+			return estimateContentCjkTokens(message.content);
+		case "bashExecution":
+			return estimateCjkAwareTextTokens(`${message.command}\n${message.output}`);
+		case "branchSummary":
+		case "compactionSummary":
+			return estimateCjkAwareTextTokens(message.summary);
+	}
+	return 0;
+}
 
 function estimateTextAndImageContentChars(content: string | Array<{ type: string; text?: string }>): number {
 	if (typeof content === "string") {
@@ -269,8 +371,13 @@ function estimateTextAndImageContentChars(content: string | Array<{ type: string
 	return chars;
 }
 
-/** Estimate token count for one message using a conservative character heuristic. */
-export function estimateTokens(message: AgentMessage): number {
+/** Estimate token count for one message using the selected estimator preset or custom estimator. */
+export function estimateTokens(
+	message: AgentMessage,
+	estimator: TokenEstimatorMode | TokenEstimator = "default",
+): number {
+	if (typeof estimator === "function") return estimator(message);
+	if (estimator === "cjk-aware") return estimateCjkAwareTokens(message);
 	let chars = 0;
 
 	switch (message.role) {
@@ -375,6 +482,7 @@ export function findCutPoint(
 	startIndex: number,
 	endIndex: number,
 	keepRecentTokens: number,
+	estimator: TokenEstimatorMode | TokenEstimator = "default",
 ): CutPointResult {
 	const cutPoints = findValidCutPoints(entries, startIndex, endIndex);
 
@@ -387,7 +495,7 @@ export function findCutPoint(
 	for (let i = endIndex - 1; i >= startIndex; i--) {
 		const entry = entries[i];
 		if (entry.type !== "message") continue;
-		const messageTokens = estimateTokens(entry.message as AgentMessage);
+		const messageTokens = estimateTokens(entry.message as AgentMessage, estimator);
 		accumulatedTokens += messageTokens;
 		if (accumulatedTokens >= keepRecentTokens) {
 			let matched = false;
@@ -551,73 +659,150 @@ export function generateSummaryWithUsage(
 	);
 }
 
+/**
+ * Resolve reasoning level for compaction summary calls.
+ * Adaptive-only models (`thinkingLevelMap.off === null` or `compat.forceAdaptiveThinking === true`)
+ * receive `"low"` instead of omitting reasoning so gateways do not exhaust `maxTokens` on deep thinking.
+ */
+export function resolveCompactionReasoning(
+	model: Model<Api>,
+	thinkingLevel: ThinkingLevel | undefined,
+	mode: "preserve" | "auto" = "preserve",
+): Exclude<ThinkingLevel, "off"> | undefined {
+	if (!model.reasoning) return undefined;
+	const candidate = model as {
+		thinkingLevelMap?: Record<string, unknown>;
+		compat?: { forceAdaptiveThinking?: boolean };
+	};
+	const adaptiveOnly =
+		candidate.thinkingLevelMap?.off === null || candidate.compat?.forceAdaptiveThinking === true;
+	if (mode === "auto") {
+		return adaptiveOnly ? "low" : undefined;
+	}
+	if (thinkingLevel && thinkingLevel !== "off") return thinkingLevel;
+	return adaptiveOnly ? "low" : undefined;
+}
+
 export interface SummaryGenerationOptions {
 	model: Model<Api>;
 	reserveTokens: number;
+	summaryMaxTokens?: number;
 	customInstructions?: string;
 	previousSummary?: string;
 	thinkingLevel?: ThinkingLevel;
+	reasoningMode?: "preserve" | "auto";
+	prompts?: CompactionPrompts;
 }
 
-/** Generate one summary through a caller-owned one-request boundary. */
+function splitLlmMessagesIntoChunks(
+	llmMessages: ReturnType<typeof convertToLlm>,
+	budgetTokens: number,
+): Array<ReturnType<typeof convertToLlm>> {
+	if (llmMessages.length === 0) return [[]];
+	const chunks: Array<ReturnType<typeof convertToLlm>> = [];
+	let current: ReturnType<typeof convertToLlm> = [];
+	let currentTokens = 0;
+	for (const msg of llmMessages) {
+		const serialized = serializeConversation([msg]);
+		const msgTokens = estimateCjkAwareTextTokens(serialized);
+		if (current.length > 0 && currentTokens + msgTokens > budgetTokens) {
+			chunks.push(current);
+			current = [msg];
+			currentTokens = msgTokens;
+		} else {
+			current.push(msg);
+			currentTokens += msgTokens;
+		}
+	}
+	if (current.length > 0) chunks.push(current);
+	return chunks;
+}
+
+function summaryMaxTokensFor(
+	model: Model<Api>,
+	reserveTokens: number,
+	summaryMaxTokens: number | undefined,
+	fallbackRatio: number,
+): number {
+	const raw = summaryMaxTokens ?? Math.floor(fallbackRatio * reserveTokens);
+	return Math.min(raw, model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY);
+}
+
+/** Generate one summary through a caller-owned one-request boundary, chunking oversized histories. */
 export async function generateSummaryWithRequest(
 	currentMessages: AgentMessage[],
 	options: SummaryGenerationOptions,
 	request: SummaryRequest,
 	context: Context,
 ): Promise<Result<{ text: string; usage: Usage }, CompactionError>> {
-	const { model, reserveTokens, customInstructions, previousSummary, thinkingLevel } = options;
-	const maxTokens = Math.min(
-		Math.floor(0.8 * reserveTokens),
-		model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
-	);
-	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
-	if (customInstructions) {
-		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
-	}
+	const {
+		model,
+		reserveTokens,
+		summaryMaxTokens,
+		customInstructions,
+		previousSummary,
+		thinkingLevel,
+		reasoningMode,
+		prompts,
+	} = options;
+	const maxTokens = summaryMaxTokensFor(model, reserveTokens, summaryMaxTokens, 0.8);
+	const systemPrompt = prompts?.systemPrompt ?? SUMMARIZATION_SYSTEM_PROMPT;
+	const summarizationTemplate = prompts?.summarizationPrompt ?? SUMMARIZATION_PROMPT;
+	const updateTemplate = prompts?.updateSummarizationPrompt ?? UPDATE_SUMMARIZATION_PROMPT;
 	const llmMessages = convertToLlm(currentMessages);
-	const conversationText = serializeConversation(llmMessages);
-	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
-	if (previousSummary) {
-		promptText += `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n`;
-	}
-	promptText += basePrompt;
+	const chunkBudget =
+		model.contextWindow > 0
+			? Math.max(MIN_CHUNK_BUDGET_TOKENS, Math.floor(model.contextWindow * CHUNK_WINDOW_RATIO))
+			: DEFAULT_CHUNK_BUDGET_TOKENS;
+	const chunks = splitLlmMessagesIntoChunks(llmMessages, chunkBudget);
+	const reasoning = resolveCompactionReasoning(model, thinkingLevel, reasoningMode);
+	const completionOptions = reasoning !== undefined ? { maxTokens, reasoning } : { maxTokens };
 
-	const summarizationMessages = [
-		{
-			role: "user" as const,
-			content: [{ type: "text" as const, text: promptText }],
-			timestamp: Date.now(),
-		},
-	];
+	let rollingSummary = previousSummary;
+	let totalUsage: Usage | undefined;
+	for (const chunk of chunks) {
+		let basePrompt = rollingSummary ? updateTemplate : summarizationTemplate;
+		if (customInstructions) {
+			basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
+		}
+		const conversationText = serializeConversation(chunk);
+		let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
+		if (rollingSummary) {
+			promptText += `<previous-summary>\n${rollingSummary}\n</previous-summary>\n\n`;
+		}
+		promptText += basePrompt;
 
-	const completionOptions =
-		model.reasoning && thinkingLevel && thinkingLevel !== "off"
-			? { maxTokens, reasoning: thinkingLevel }
-			: { maxTokens };
+		const summarizationMessages = [
+			{
+				role: "user" as const,
+				content: [{ type: "text" as const, text: promptText }],
+				timestamp: Date.now(),
+			},
+		];
 
-	const response = await withModelTelemetry(context, (requestContext) =>
-		request(
-			{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: summarizationMessages },
-			createSummaryRequestOptions(completionOptions, requestContext),
-			requestContext,
-		),
-	);
-	if (response.stopReason === "aborted") {
-		return err(new CompactionError("aborted", response.errorMessage || "Summarization aborted"));
-	}
-	if (response.stopReason === "error") {
-		return err(
-			new CompactionError(
-				"summarization_failed",
-				`Summarization failed: ${response.errorMessage || "Unknown error"}`,
+		const response = await withModelTelemetry(context, (requestContext) =>
+			request(
+				{ systemPrompt, messages: summarizationMessages },
+				createSummaryRequestOptions(completionOptions, requestContext),
+				requestContext,
 			),
 		);
+		if (response.stopReason === "aborted") {
+			return err(new CompactionError("aborted", response.errorMessage || "Summarization aborted"));
+		}
+		if (response.stopReason === "error") {
+			return err(
+				new CompactionError(
+					"summarization_failed",
+					`Summarization failed: ${response.errorMessage || "Unknown error"}`,
+				),
+			);
+		}
+		rollingSummary = contentText(response.content);
+		totalUsage = totalUsage ? addUsage(totalUsage, response.usage) : response.usage;
 	}
 
-	const textContent = contentText(response.content);
-
-	return ok({ text: textContent, usage: response.usage });
+	return ok({ text: rollingSummary ?? "", usage: totalUsage! });
 }
 
 /** Prepared inputs for a compaction run. */
@@ -674,11 +859,13 @@ export function prepareCompaction(
 	}
 	const boundaryEnd = compactableEntries.length;
 
+	const estimator = settings.tokenEstimator ?? "default";
 	const tokensBefore = estimateContextTokens(
 		buildContextEntries(pathEntries).flatMap(sessionEntryToContextMessages),
+		estimator,
 	).tokens;
 
-	const cutPoint = findCutPoint(compactableEntries, 0, boundaryEnd, settings.keepRecentTokens);
+	const cutPoint = findCutPoint(compactableEntries, 0, boundaryEnd, settings.keepRecentTokens, estimator);
 	const historyEnd = cutPoint.isSplitTurn ? cutPoint.turnStartIndex : cutPoint.firstKeptEntryIndex;
 	const messagesToSummarize: AgentMessage[] = [];
 	for (let i = 0; i < historyEnd; i++) {
@@ -757,6 +944,8 @@ export interface CompactGenerationOptions {
 	model: Model<Api>;
 	customInstructions?: string;
 	thinkingLevel?: ThinkingLevel;
+	reasoningMode?: "preserve" | "auto";
+	prompts?: CompactionPrompts;
 }
 
 /** Generate compaction data through a caller-owned boundary for each provider request. */
@@ -766,7 +955,7 @@ export async function compactWithRequest(
 	request: SummaryRequest,
 	context: Context,
 ): Promise<Result<CompactResult, CompactionError>> {
-	const { model, customInstructions, thinkingLevel } = options;
+	const { model, customInstructions, thinkingLevel, reasoningMode, prompts } = options;
 	const {
 		messagesToSummarize,
 		turnPrefixMessages,
@@ -782,34 +971,68 @@ export async function compactWithRequest(
 	let summaryUsage: Usage;
 
 	if (isSplitTurn && turnPrefixMessages.length > 0) {
-		let historyText = "No prior history.";
-		let historyUsage: Usage | undefined;
 		if (messagesToSummarize.length > 0) {
-			const historyResult = await generateSummaryWithRequest(
-				messagesToSummarize,
-				{ model, reserveTokens: settings.reserveTokens, customInstructions, previousSummary, thinkingLevel },
+			const [historyResult, turnPrefixResult] = await Promise.all([
+				generateSummaryWithRequest(
+					messagesToSummarize,
+					{
+						model,
+						reserveTokens: settings.reserveTokens,
+						summaryMaxTokens: settings.summaryMaxTokens,
+						customInstructions,
+						previousSummary,
+						thinkingLevel,
+						reasoningMode,
+						prompts,
+					},
+					request,
+					context,
+				),
+				generateTurnPrefixSummary(
+					turnPrefixMessages,
+					model,
+					settings.reserveTokens,
+					settings.summaryMaxTokens,
+					thinkingLevel,
+					reasoningMode,
+					prompts,
+					request,
+					context,
+				),
+			]);
+			if (!historyResult.ok) return err(historyResult.error);
+			if (!turnPrefixResult.ok) return err(turnPrefixResult.error);
+			summary = `${historyResult.value.text}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.value.text}`;
+			summaryUsage = addUsage(historyResult.value.usage, turnPrefixResult.value.usage);
+		} else {
+			const turnPrefixResult = await generateTurnPrefixSummary(
+				turnPrefixMessages,
+				model,
+				settings.reserveTokens,
+				settings.summaryMaxTokens,
+				thinkingLevel,
+				reasoningMode,
+				prompts,
 				request,
 				context,
 			);
-			if (!historyResult.ok) return err(historyResult.error);
-			historyText = historyResult.value.text;
-			historyUsage = historyResult.value.usage;
+			if (!turnPrefixResult.ok) return err(turnPrefixResult.error);
+			summary = `No prior history.\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.value.text}`;
+			summaryUsage = turnPrefixResult.value.usage;
 		}
-		const turnPrefixResult = await generateTurnPrefixSummary(
-			turnPrefixMessages,
-			model,
-			settings.reserveTokens,
-			thinkingLevel,
-			request,
-			context,
-		);
-		if (!turnPrefixResult.ok) return err(turnPrefixResult.error);
-		summary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.value.text}`;
-		summaryUsage = historyUsage ? addUsage(historyUsage, turnPrefixResult.value.usage) : turnPrefixResult.value.usage;
 	} else {
 		const summaryResult = await generateSummaryWithRequest(
 			messagesToSummarize,
-			{ model, reserveTokens: settings.reserveTokens, customInstructions, previousSummary, thinkingLevel },
+			{
+				model,
+				reserveTokens: settings.reserveTokens,
+				summaryMaxTokens: settings.summaryMaxTokens,
+				customInstructions,
+				previousSummary,
+				thinkingLevel,
+				reasoningMode,
+				prompts,
+			},
 			request,
 			context,
 		);
@@ -828,17 +1051,24 @@ async function generateTurnPrefixSummary(
 	messages: AgentMessage[],
 	model: Model<Api>,
 	reserveTokens: number,
+	summaryMaxTokens: number | undefined,
 	thinkingLevel: ThinkingLevel | undefined,
+	reasoningMode: "preserve" | "auto" | undefined,
+	prompts: CompactionPrompts | undefined,
 	request: SummaryRequest,
 	context: Context,
 ): Promise<Result<{ text: string; usage: Usage }, CompactionError>> {
-	const maxTokens = Math.min(
-		Math.floor(0.5 * reserveTokens),
-		model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
+	const maxTokens = summaryMaxTokensFor(
+		model,
+		reserveTokens,
+		summaryMaxTokens !== undefined ? Math.max(1, Math.floor(summaryMaxTokens * 0.625)) : undefined,
+		0.5,
 	);
 	const llmMessages = convertToLlm(messages);
 	const conversationText = serializeConversation(llmMessages);
-	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+	const systemPrompt = prompts?.systemPrompt ?? SUMMARIZATION_SYSTEM_PROMPT;
+	const turnPrefixPrompt = prompts?.turnPrefixSummarizationPrompt ?? TURN_PREFIX_SUMMARIZATION_PROMPT;
+	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${turnPrefixPrompt}`;
 	const summarizationMessages = [
 		{
 			role: "user" as const,
@@ -847,13 +1077,11 @@ async function generateTurnPrefixSummary(
 		},
 	];
 
-	const completionOptions =
-		model.reasoning && thinkingLevel && thinkingLevel !== "off"
-			? { maxTokens, reasoning: thinkingLevel }
-			: { maxTokens };
+	const reasoning = resolveCompactionReasoning(model, thinkingLevel, reasoningMode);
+	const completionOptions = reasoning !== undefined ? { maxTokens, reasoning } : { maxTokens };
 	const response = await withModelTelemetry(context, (requestContext) =>
 		request(
-			{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: summarizationMessages },
+			{ systemPrompt, messages: summarizationMessages },
 			createSummaryRequestOptions(completionOptions, requestContext),
 			requestContext,
 		),

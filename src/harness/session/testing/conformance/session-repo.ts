@@ -7,6 +7,7 @@ import type {
 	LaneConfiguration,
 	LaneState,
 	Session,
+	SessionCreateOptions,
 	SessionMetadata,
 	SessionRepo,
 	UsageRow,
@@ -141,7 +142,7 @@ function createCase<TRepo>(
 /** Creates lifecycle cases for repositories that support creation, discovery, open, and deletion. */
 export function createSessionRepoLifecycleConformance<TMetadata extends SessionMetadata>(
 	// Require only the methods this group exercises so partial backends can run it independently.
-	backendFactory: () => Promise<Pick<SessionRepo<TMetadata>, "create" | "open" | "list" | "delete">>,
+	backendFactory: () => Promise<Pick<SessionRepo<TMetadata, SessionCreateOptions, undefined>, "create" | "open" | "list" | "delete">>,
 	onClose?: () => void | Promise<void>,
 ): readonly ConformanceCase[] {
 	const factory = prepareRepoCaseFactory(backendFactory, onClose);
@@ -1173,7 +1174,7 @@ export function createSessionRepoForkConformance<TMetadata extends SessionMetada
 
 /** Creates every SessionRepo conformance case. */
 export function createSessionRepoConformance<TMetadata extends SessionMetadata>(
-	factory: () => Promise<SessionRepo<TMetadata>>,
+	factory: () => Promise<SessionRepo<TMetadata, SessionCreateOptions, undefined>>,
 	onClose?: () => void | Promise<void>,
 ): readonly ConformanceCase[] {
 	return [

@@ -11,6 +11,8 @@ import type {
 	EntryQuery,
 	IdGenerator,
 	JsonValue,
+	ReadOnlyBranch,
+	ReadOnlySession,
 	Session,
 	SessionMetadata,
 	SessionMutation,
@@ -467,6 +469,148 @@ export class StorageBackedSession<TMetadata extends SessionMetadata = SessionMet
 		if (name.includes("\u0000")) {
 			throw new SessionInvalidBranchError(name, "branch name must not contain \\u0000");
 		}
+	}
+
+	private assertOpen(): void {
+		if (this.state !== "open") throw this.closedError;
+	}
+}
+
+/**
+ * Read-only view over a `Storage` instance that does not expose mutation APIs.
+ * Closing this handle closes its underlying storage without touching exclusive
+ * repository open-session slots.
+ */
+export class ReadOnlyStorageSession<TMetadata extends SessionMetadata = SessionMetadata>
+	implements ReadOnlySession<TMetadata>
+{
+	readonly metadata: TMetadata;
+	private readonly storage: Storage;
+	private readonly closedError = new Error("Session is closed");
+	private state: "open" | "closed" = "open";
+	private closePromise: Promise<void> | undefined;
+
+	constructor(metadata: TMetadata, storage: Storage) {
+		this.metadata = metadata;
+		this.storage = storage;
+	}
+
+	async getEntries(ids: string[], context: Context): Promise<Map<string, Entry>> {
+		this.assertOpen();
+		return this.storage.getEntries(ids, context);
+	}
+
+	async getEntry(id: string, context: Context): Promise<Entry | undefined> {
+		return (await this.getEntries([id], context)).get(id);
+	}
+
+	async getValue<T>(address: Value<T>, context: Context): Promise<StoredValue<T> | undefined> {
+		this.assertOpen();
+		return this.storage.getValue(address, context);
+	}
+
+	async scanValues<T>(prefix: Value<T>, context: Context): Promise<StoredValue<T>[]> {
+		this.assertOpen();
+		return this.storage.scanValues(prefix, context);
+	}
+
+	async readList<T>(
+		address: ValueList<T>,
+		options: ListReadOptions | undefined,
+		context: Context,
+	): Promise<ListElement<T>[]> {
+		this.assertOpen();
+		return this.storage.readList(address, options, context);
+	}
+
+	async scanBranch(query: StorageBranchScan, context: Context): Promise<Entry[]> {
+		this.assertOpen();
+		return this.storage.scanBranch(query, context);
+	}
+
+	async getStats(context: Context): Promise<SessionStats> {
+		this.assertOpen();
+		return this.storage.getStats(context);
+	}
+
+	async getName(context: Context): Promise<string | undefined> {
+		return (await this.getValue(sessionName, context))?.value;
+	}
+
+	async getLabel(targetId: string, context: Context): Promise<string | undefined> {
+		return (await this.getValue(entryLabel(targetId), context))?.value;
+	}
+
+	async findEntries(query: EntryQuery | undefined, context: Context): Promise<Entry[]> {
+		query ??= {};
+		this.assertOpen();
+		const order = query.order ?? "desc";
+		if (query.cursor !== undefined) {
+			if (order === "asc" && query.cursor.seq === Number.MAX_SAFE_INTEGER) return [];
+			if (order === "desc" && query.cursor.seq <= 1) return [];
+		}
+		return this.storage.scanEntries(
+			{
+				type: query.type,
+				customType: query.customType,
+				order,
+				limit: query.limit,
+				...(query.cursor === undefined
+					? {}
+					: order === "asc"
+						? { fromSeq: query.cursor.seq + 1 }
+						: { toSeq: query.cursor.seq - 1 }),
+			},
+			context,
+		);
+	}
+
+	async findEntry(query: EntryQuery | undefined, context: Context): Promise<Entry | undefined> {
+		query ??= {};
+		return (
+			await this.findEntries({ ...query, limit: query.limit === undefined ? 1 : Math.min(query.limit, 1) }, context)
+		)[0];
+	}
+
+	async branch(name: string, context: Context): Promise<ReadOnlyBranch | undefined> {
+		this.assertOpen();
+		if (name.length === 0) throw new SessionInvalidBranchError(name, "branch name must not be empty");
+		if (name.includes("\u0000")) {
+			throw new SessionInvalidBranchError(name, "branch name must not contain \\u0000");
+		}
+		if ((await this.getValue(branchTip(name), context)) === undefined) return undefined;
+		const getTipId = async (tipContext: Context): Promise<string | null> => {
+			const stored = await this.getValue(branchTip(name), tipContext);
+			if (stored === undefined) throw new SessionInvariantError(`Unknown branch: ${name}`);
+			return stored.value;
+		};
+		const findEntries = async (query: BranchScan | undefined, scanContext: Context): Promise<Entry[]> => {
+			query ??= {};
+			const start = query.start ?? (await getTipId(scanContext));
+			if (start === null) return [];
+			return this.scanBranch({ ...query, start, order: query.order ?? "newestFirst" }, scanContext);
+		};
+		return {
+			name,
+			getTipId,
+			findEntries,
+			async findEntry(query, scanContext) {
+				query ??= {};
+				return (
+					await findEntries(
+						{ ...query, limit: query.limit === undefined ? 1 : Math.min(query.limit, 1) },
+						scanContext,
+					)
+				)[0];
+			},
+		};
+	}
+
+	close(context: Context): Promise<void> {
+		if (this.closePromise !== undefined) return this.closePromise;
+		this.state = "closed";
+		this.closePromise = this.storage.close(context);
+		return this.closePromise;
 	}
 
 	private assertOpen(): void {

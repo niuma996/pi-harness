@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { BACKGROUND_CONTEXT } from "../../src/harness/context.ts";
 import { NodeExecutionEnv } from "../../src/harness/env/nodejs.ts";
 import { loadSkills, loadSourcedSkills } from "../../src/harness/skills.ts";
+import { type ExecutionEnv, FileError, ok } from "../../src/harness/types.ts";
 import { createTempDir } from "./session-test-utils.ts";
 
 describe("loadSkills", () => {
@@ -146,5 +147,100 @@ Use this skill.
 
 		expect(diagnostics).toEqual([]);
 		expect(skills.map((skill) => skill.name).sort()).toEqual(["nested-skill", "skills"]);
+	});
+
+	it("handles Windows backslash paths, mixed drive-letter casing, and .gitignore without throwing", async () => {
+		const rootInput = "c:\\workspace\\skills";
+		const files = new Map<string, string>([
+			["C:/workspace/skills/.gitignore", "ignored/\n"],
+			[
+				"C:/workspace/skills/example/SKILL.md",
+				"---\nname: example\ndescription: Windows skill\n---\nUse on Windows.",
+			],
+			[
+				"C:/workspace/skills/ignored/SKILL.md",
+				"---\nname: ignored\ndescription: Should be ignored\n---\nIgnored.",
+			],
+		]);
+		const toKey = (p: string): string => {
+			const norm = p.replace(/\\/g, "/").replace(/\/+$/, "");
+			return /^[A-Za-z]:/.test(norm) ? `${norm[0]!.toUpperCase()}${norm.slice(1)}` : norm;
+		};
+		const toWin = (p: string): string => p.replace(/\//g, "\\");
+		const dirs = new Set(["C:/workspace/skills", "C:/workspace/skills/example", "C:/workspace/skills/ignored"]);
+		const winEnv = {
+			cwd: rootInput,
+			async fileInfo(path: string) {
+				const key = toKey(path);
+				if (dirs.has(key)) {
+					return ok({
+						name: key.split("/").pop()!,
+						path: toWin(key),
+						kind: "directory" as const,
+						size: 0,
+						mtimeMs: 0,
+					});
+				}
+				const content = files.get(key);
+				if (content !== undefined) {
+					return ok({
+						name: key.split("/").pop()!,
+						path: toWin(key),
+						kind: "file" as const,
+						size: content.length,
+						mtimeMs: 0,
+					});
+				}
+				return { ok: false as const, error: new FileError("not_found", "not found", path) };
+			},
+			async listDir(path: string) {
+				const prefix = `${toKey(path)}/`;
+				const children = new Map<string, "file" | "directory">();
+				for (const d of dirs) {
+					if (d.startsWith(prefix)) {
+						const rest = d.slice(prefix.length);
+						if (!rest.includes("/")) children.set(rest, "directory");
+					}
+				}
+				for (const f of files.keys()) {
+					if (f.startsWith(prefix)) {
+						const rest = f.slice(prefix.length);
+						if (!rest.includes("/")) children.set(rest, "file");
+					}
+				}
+				return ok(
+					[...children.entries()].map(([name, kind]) => ({
+						name,
+						path: toWin(`${prefix}${name}`),
+						kind,
+						size: 0,
+						mtimeMs: 0,
+					})),
+				);
+			},
+			async joinPath(parts: string[]) {
+				return ok(parts.map((p) => p.replace(/[\\/]+$/, "")).join("\\"));
+			},
+			async readTextFile(path: string) {
+				const content = files.get(toKey(path));
+				if (content === undefined) {
+					return { ok: false as const, error: new FileError("not_found", "not found", path) };
+				}
+				return ok(content);
+			},
+		} as unknown as ExecutionEnv;
+
+		const { skills, diagnostics } = await loadSkills(winEnv, rootInput, BACKGROUND_CONTEXT);
+
+		expect(diagnostics).toEqual([]);
+		expect(skills).toEqual([
+			{
+				name: "example",
+				description: "Windows skill",
+				content: "Use on Windows.",
+				filePath: "C:\\workspace\\skills\\example\\SKILL.md",
+				disableModelInvocation: false,
+			},
+		]);
 	});
 });

@@ -13,6 +13,8 @@ export {
 } from "./edit.ts";
 export {
 	createReadTool,
+	type ReadContentDecoder,
+	type ReadContentDecoderContext,
 	type ReadImageProcessor,
 	type ReadImageProcessorResult,
 	type ReadToolDetails,

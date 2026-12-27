@@ -1,5 +1,6 @@
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { type Static, Type } from "typebox";
+import type { AgentToolResult } from "../../types.ts";
 import type { Context } from "../context.ts";
 import type { AgentHarnessTool } from "../types.ts";
 import { getOrThrow } from "../types.ts";
@@ -37,11 +38,40 @@ export type ReadImageProcessor = (
 	context: Context,
 ) => Promise<ReadImageProcessorResult>;
 
+export interface ReadContentDecoderContext {
+	readonly path: string;
+	readonly absolutePath: string;
+	readonly offset?: number;
+	readonly limit?: number;
+}
+
+/**
+ * Optional decoder invoked after built-in image detection and before UTF-8 text decoding.
+ * `bytes` contains the full raw file contents read once by `createReadTool`. Returning a
+ * non-`undefined` result bypasses built-in UTF-8 decoding, `offset`/`limit` line slicing, and
+ * `DEFAULT_MAX_LINES`/`DEFAULT_MAX_BYTES` truncation — decoders must apply `info.offset`/`info.limit`
+ * and bound output size themselves. Return `undefined` to fall through to the next decoder or the
+ * default text reader.
+ */
+export type ReadContentDecoder = (
+	bytes: Uint8Array,
+	info: ReadContentDecoderContext,
+	context: Context,
+) =>
+	| Promise<AgentToolResult<ReadToolDetails | undefined> | undefined>
+	| AgentToolResult<ReadToolDetails | undefined>
+	| undefined;
+
 export interface ReadToolOptions {
 	/** Whether an injected image processor should resize images. Default: true. */
 	autoResizeImages?: boolean;
 	/** Optional image conversion/resizing implementation. */
 	imageProcessor?: ReadImageProcessor;
+	/**
+	 * Optional decoders run in order after image detection and before UTF-8 text decoding.
+	 * Each receives the full raw file `bytes`; a non-`undefined` return skips built-in slicing and truncation.
+	 */
+	contentDecoders?: readonly ReadContentDecoder[];
 }
 
 export function createReadTool<TContext extends ExecutionToolContext = ExecutionToolContext>(
@@ -97,6 +127,14 @@ export function createReadTool<TContext extends ExecutionToolContext = Execution
 					] satisfies Array<TextContent | ImageContent>,
 					details: undefined,
 				};
+			}
+
+			if (options?.contentDecoders) {
+				const info: ReadContentDecoderContext = { path, absolutePath, offset, limit };
+				for (const decoder of options.contentDecoders) {
+					const decoded = await decoder(bytes, info, context);
+					if (decoded !== undefined) return decoded;
+				}
 			}
 
 			const textContent = new TextDecoder().decode(bytes);

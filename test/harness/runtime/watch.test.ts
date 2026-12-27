@@ -1,7 +1,12 @@
 import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import type { AssistantMessageFrame } from "../../../src/shims/assistant-message-frame.ts";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { type HarnessEvent, HarnessFault, type WatchHandle } from "../../../src/harness/agent-harness.ts";
+import {
+	HarnessClosed,
+	type HarnessEvent,
+	HarnessFault,
+	type WatchHandle,
+} from "../../../src/harness/agent-harness.ts";
 import { DEFAULT_COMPACTION_SETTINGS } from "../../../src/harness/compaction/compaction.ts";
 import { BACKGROUND_CONTEXT, type Context, createContextKey, withContextValue } from "../../../src/harness/context.ts";
 import { createAgentHarness, Harness } from "../../../src/harness/runtime/harness.ts";
@@ -590,5 +595,60 @@ describe("runtime lane watch", () => {
 		expect(watch.snapshot.transcript.map(({ id }) => id)).toEqual([entryId]);
 		expect(seen).not.toHaveBeenCalled();
 		watch.unsubscribe();
+	});
+});
+
+describe("runtime session watch", () => {
+	it("captures initial overview snapshot, streams lane lifecycle events, resnapshots, and reports fault/close", async () => {
+		const session = await createSession();
+		const provider = fauxProvider();
+		provider.setResponses([fauxAssistantMessage("ok")]);
+		const models = createModels();
+		models.setProvider(provider.provider);
+		const { harness } = await createAgentHarness({ session, models, model: provider.getModel() }, BACKGROUND_CONTEXT);
+		if (!(harness instanceof Harness)) throw new Error("Expected runtime Harness");
+
+		const watch = await harness.watchSession(BACKGROUND_CONTEXT);
+		expect(watch.snapshot.faulted).toBe(false);
+		expect(watch.snapshot.lanes.map((l) => l.name)).toEqual(["main"]);
+
+		// Returned snapshot is isolated from internal mutations.
+		watch.snapshot.lanes[0]!.tipId = "mutated";
+		const resnap1 = await watch.resnapshot(BACKGROUND_CONTEXT);
+		expect(resnap1.lanes[0]!.tipId).toBeNull();
+
+		const events: HarnessEvent[] = [];
+		watch.start((event) => {
+			events.push(event);
+		});
+
+		const worker = await harness.lane("worker", BACKGROUND_CONTEXT);
+		await worker.prompt("hello", undefined, BACKGROUND_CONTEXT);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(events.some((e) => e.type === "lane_created" && e.lane === "worker")).toBe(true);
+		expect(events.some((e) => e.type === "run_start" && e.lane === "worker")).toBe(true);
+		expect(events.some((e) => e.type === "entry_added" && e.lane === "worker")).toBe(true);
+		expect(events.some((e) => e.type === "run_end" && e.lane === "worker")).toBe(true);
+
+		const resnap2 = await watch.resnapshot(BACKGROUND_CONTEXT);
+		expect(resnap2.lanes.map((l) => l.name).sort()).toEqual(["main", "worker"]);
+		expect(resnap2.lanes.find((l) => l.name === "worker")?.operation).toBeNull();
+		expect(resnap2.lanes.find((l) => l.name === "worker")?.tipId).not.toBeNull();
+
+		const fault = harness.fault(new Error("boom"), BACKGROUND_CONTEXT);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(fault).toBeInstanceOf(HarnessFault);
+		expect(events.some((e) => e.type === "fault")).toBe(true);
+		await expect(harness.watchSession(BACKGROUND_CONTEXT)).rejects.toBeInstanceOf(HarnessFault);
+		watch.unsubscribe();
+
+		const session2 = await createSession();
+		const { harness: harness2 } = await createAgentHarness(
+			{ session: session2, models, model: provider.getModel() },
+			BACKGROUND_CONTEXT,
+		);
+		await harness2.close(BACKGROUND_CONTEXT);
+		await expect(harness2.watchSession(BACKGROUND_CONTEXT)).rejects.toBeInstanceOf(HarnessClosed);
 	});
 });

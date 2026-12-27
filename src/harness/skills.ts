@@ -389,8 +389,14 @@ function dirnameEnvPath(path: string): string {
 function relativeEnvPath(root: string, path: string): string {
 	const normalizedRoot = root.replace(/\\/g, "/").replace(/\/+$/, "");
 	const normalizedPath = path.replace(/\\/g, "/").replace(/\/+$/, "");
-	if (normalizedPath === normalizedRoot) return "";
-	return normalizedPath.startsWith(`${normalizedRoot}/`)
+	const comparableRoot = /^[A-Za-z]:(?:\/|$)/.test(normalizedRoot)
+		? `${normalizedRoot[0]!.toLowerCase()}${normalizedRoot.slice(1)}`
+		: normalizedRoot;
+	const comparablePath = /^[A-Za-z]:(?:\/|$)/.test(normalizedPath)
+		? `${normalizedPath[0]!.toLowerCase()}${normalizedPath.slice(1)}`
+		: normalizedPath;
+	if (comparablePath === comparableRoot) return "";
+	return comparablePath.startsWith(`${comparableRoot}/`)
 		? normalizedPath.slice(normalizedRoot.length + 1)
 		: normalizedPath.replace(/^\/+/, "");
 }

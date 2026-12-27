@@ -17,7 +17,7 @@ import {
 import type { AgentHarnessStreamOptions } from "../../types.ts";
 import type { Lane } from "../lane.ts";
 import { readBoundedContext } from "../transcript.ts";
-import type { ContinueOperationResult, Drive, ProcedureResult } from "../types.ts";
+import type { Config, ContinueOperationResult, Drive, ProcedureResult } from "../types.ts";
 import { openAssistantResponse, publishConfigurationFailure, publishResponse } from "./response.ts";
 import { waitUntil } from "./retry.ts";
 
@@ -54,10 +54,9 @@ function configurationError(
 }
 
 async function resolveSystemPrompt<TContext extends object | undefined>(
-	lane: Lane<TContext>,
+	config: Config<TContext>,
 	context: Context,
 ): Promise<string> {
-	const config = lane.readConfig();
 	if (config.systemPrompt === undefined) return "";
 	if (typeof config.systemPrompt === "string") return config.systemPrompt;
 	const source = config.toolContext;
@@ -100,7 +99,7 @@ async function prepareGeneration<TContext extends object | undefined>(
 
 	const messages = await readBoundedContext(lane, drive, generation);
 	if (messages.kind === "cancel_requested") return messages;
-	const systemPrompt = await resolveSystemPrompt(lane, drive.context);
+	const systemPrompt = await resolveSystemPrompt(config, drive.context);
 	const beforeRequest = await lane.hooks.runWithGate(
 		"before_request",
 		{

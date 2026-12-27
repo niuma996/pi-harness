@@ -1,10 +1,20 @@
 import { uuidv7 } from "@earendil-works/pi-ai/utils/uuid";
 import type { Context } from "../../context.ts";
 import type { FileInfo, FileSystem } from "../../types.ts";
-import { StorageBackedSession } from "../session.ts";
-import type { ForkOptions, Session, SessionRepo } from "../types.ts";
+import { ReadOnlyStorageSession, StorageBackedSession } from "../session.ts";
+import type {
+	ForkOptions,
+	ReadOnlySession,
+	ScannedSessionMessage,
+	Session,
+	SessionInspectOptions,
+	SessionInspectResult,
+	SessionMessageScanOptions,
+	SessionRepo,
+} from "../types.ts";
 import { parseJsonlSessionHeader } from "./codec.ts";
 import { type JsonlForkInput, runJsonlFork } from "./fork.ts";
+import { inspectJsonlSessionFile, scanJsonlSessionMessages } from "./inspect.ts";
 import { fileValue } from "./io.ts";
 import { LegacyV3Source, metadataFromLegacyV3Header } from "./legacy-v3.ts";
 import { JsonlStorage } from "./storage.ts";
@@ -82,10 +92,16 @@ export class JsonlSessionRepo
 				cwd,
 				...(options.parentSessionId === undefined ? {} : { parentSessionId: options.parentSessionId }),
 			};
+			const initialWrites = options.initialValues ? [...options.initialValues] : [];
+			for (const write of initialWrites) {
+				if (write.kind !== "value" || write.op !== "set") {
+					throw new TypeError("initialValues entries must be value set writes");
+				}
+			}
 			storage = await JsonlStorage.create(
 				{ fileSystem: this.fileSystem, path, now: this.now, fsync: this.fsync },
 				header,
-				[],
+				initialWrites,
 				context,
 			);
 			const info = fileValue(await this.fileSystem.fileInfo(path, context), `Failed to read session ${path}`);
@@ -113,6 +129,33 @@ export class JsonlSessionRepo
 		}
 	}
 
+	async openReadOnly(
+		metadata: JsonlSessionMetadata,
+		context: Context,
+	): Promise<ReadOnlySession<JsonlSessionMetadata>> {
+		this.assertOpen();
+		const storage = await this.loadStorage(metadata, context, true);
+		return new ReadOnlyStorageSession(metadata, storage);
+	}
+
+	async inspect(
+		metadata: JsonlSessionMetadata,
+		options: SessionInspectOptions | undefined,
+		context: Context,
+	): Promise<SessionInspectResult<JsonlSessionMetadata>> {
+		this.assertOpen();
+		return inspectJsonlSessionFile(this.fileSystem, metadata.path, metadata, options, context);
+	}
+
+	async scanMessages(
+		metadata: JsonlSessionMetadata,
+		options: SessionMessageScanOptions | undefined,
+		context: Context,
+	): Promise<ScannedSessionMessage[]> {
+		this.assertOpen();
+		return scanJsonlSessionMessages(this.fileSystem, metadata.path, options, context);
+	}
+
 	async list(options: JsonlSessionListOptions | undefined, context: Context): Promise<JsonlSessionMetadata[]> {
 		options ??= {};
 		this.assertOpen();
@@ -129,7 +172,14 @@ export class JsonlSessionRepo
 			cwd === undefined ? await this.sessionDirectories(root, context) : [await this.sessionDirectory(cwd, context)];
 		const metadata: JsonlSessionMetadata[] = [];
 		for (const directory of directories) metadata.push(...(await this.listDirectory(directory, cwd, context)));
-		return metadata.sort(
+		const parentFilter = options.parentSessionId;
+		const filtered =
+			parentFilter === undefined
+				? metadata
+				: metadata.filter((entry) =>
+						parentFilter === null ? entry.parentSessionId === undefined : entry.parentSessionId === parentFilter,
+					);
+		return filtered.sort(
 			(left, right) =>
 				right.createdAt - left.createdAt || left.id.localeCompare(right.id) || left.cwd.localeCompare(right.cwd),
 		);
@@ -360,21 +410,25 @@ export class JsonlSessionRepo
 		return `${cwd}\0${id}`;
 	}
 
-	private async loadStorage(metadata: JsonlSessionMetadata, context: Context): Promise<JsonlStorage> {
+	private async loadStorage(
+		metadata: JsonlSessionMetadata,
+		context: Context,
+		readOnly = false,
+	): Promise<JsonlStorage> {
 		if (
 			!fileValue(await this.fileSystem.exists(metadata.path, context), `Failed to check session ${metadata.path}`)
 		) {
 			throw new Error(`Session file does not exist: ${metadata.path}`);
 		}
-		const storage = await JsonlStorage.open(
-			{
-				fileSystem: this.fileSystem,
-				path: metadata.path,
-				now: this.now,
-				fsync: this.fsync,
-			},
-			context,
-		);
+		const storageOptions = {
+			fileSystem: this.fileSystem,
+			path: metadata.path,
+			now: this.now,
+			fsync: this.fsync,
+		};
+		const storage = readOnly
+			? await JsonlStorage.openReadOnly(storageOptions, context)
+			: await JsonlStorage.open(storageOptions, context);
 		try {
 			if (storage.header.id !== metadata.id || storage.header.cwd !== metadata.cwd) {
 				throw new Error(`Session identity does not match header: ${metadata.id}`);

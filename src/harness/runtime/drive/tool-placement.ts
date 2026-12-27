@@ -198,6 +198,7 @@ async function commitPlacement<TContext extends object | undefined>(
 				const allTerminate = completedCalls.every((call) => call.status === "completed" && call.terminate);
 				const checkpoint: CheckpointOperation = {
 					...operationScopeOf(run),
+					completedTurns: (run.completedTurns ?? 0) + 1,
 					at: "checkpoint",
 					continuation: allTerminate
 						? { kind: "may_finish", includeFinalAssistant: false }

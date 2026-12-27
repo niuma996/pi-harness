@@ -416,6 +416,7 @@ it("covers Part 5 results, events, hooks, snapshots, tools, and stream options",
 		| "tool_end"
 		| "entry_added"
 		| "queue_update"
+		| "queue_item_settled"
 		| "value_update"
 		| "config_update"
 		| "compaction_start"
@@ -454,7 +455,7 @@ it("covers Part 5 results, events, hooks, snapshots, tools, and stream options",
 	}>();
 	expectTypeOf<AgentLane["accept"]>().returns.toEqualTypeOf<Promise<OperationAdmissionResult>>();
 	expectTypeOf<AgentLane["drive"]>().returns.toEqualTypeOf<Promise<DriveResult>>();
-	expectTypeOf<keyof DriveOptions>().toEqualTypeOf<"operationId" | "waitForRetry" | "pollDeferred">();
+	expectTypeOf<keyof DriveOptions>().toEqualTypeOf<"operationId" | "waitForRetry" | "pollDeferred" | "abortOnSignal">();
 	expectTypeOf<DriveOutcome["kind"]>().toEqualTypeOf<"settled" | "waiting">();
 	expectTypeOf<AgentLane["inspectExecution"]>().returns.toEqualTypeOf<Promise<LaneExecutionInfo>>();
 	expectTypeOf<AgentLane["getTipId"]>().returns.toEqualTypeOf<Promise<string | null>>();

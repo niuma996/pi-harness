@@ -1,5 +1,6 @@
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentToolCall, AgentToolResult } from "../../../types.ts";
+import { withAbortSignal } from "../../context.ts";
 import { AbortRequested } from "../../execution/effect-gate.ts";
 import {
 	applyBeforeToolDecision,
@@ -24,6 +25,12 @@ import {
 	setValue,
 } from "../../session/values.ts";
 import type { AgentHarnessTool, AgentHarnessToolInvocation } from "../../types.ts";
+import {
+	appendToolResultNote,
+	capToolResultContent,
+	measureToolResultContent,
+	resolveToolResultCapSettings,
+} from "../../utils/tool-result-cap.ts";
 import type { Lane } from "../lane.ts";
 import { openToolProgress } from "../progress.ts";
 import type { ContinueOperationResult, Drive, LaneState, ProcedureResult } from "../types.ts";
@@ -432,6 +439,71 @@ async function performToolInvocation<TContext extends object | undefined>(
 		patch = undefined;
 	}
 	const finalized = finalizeToolCall(cleared, executed, patch);
+	const capSettings = resolveToolResultCapSettings(lane.readConfig().toolResultCap, finalized.toolCall.name);
+	if (capSettings !== undefined) {
+		const originalContent = finalized.result.content;
+		const capped = capToolResultContent(originalContent, capSettings);
+		if (capped.truncated) {
+			let nextContent = capped.content;
+			if (capSettings.onTruncate && !drive.gate.signal.aborted) {
+				const callbackContext = withAbortSignal(drive.gate.signal, drive.context);
+				const onTruncate = capSettings.onTruncate;
+				const event = {
+					lane: lane.name,
+					runId: drive.operationId,
+					toolCallId: finalized.toolCall.id,
+					toolName: finalized.toolCall.name,
+					originalContent,
+					cappedContent: capped.content,
+					originalChars: capped.originalChars,
+					originalWeightedChars: capped.originalWeightedChars,
+					cappedChars: measureToolResultContent(capped.content).chars,
+				};
+				let onAbort: (() => void) | undefined;
+				try {
+					const rawCall = Promise.resolve().then(() => onTruncate(event, callbackContext));
+					rawCall.catch(() => {});
+					const raced = await Promise.race([
+						rawCall.then((effect) => ({ aborted: false as const, effect })),
+						new Promise<{ aborted: true }>((resolve) => {
+							onAbort = () => resolve({ aborted: true });
+							if (drive.gate.signal.aborted) onAbort();
+							else drive.gate.signal.addEventListener("abort", onAbort, { once: true });
+						}),
+					]);
+					if (!raced.aborted && raced.effect) {
+						if (raced.effect.content !== undefined) {
+							nextContent = capToolResultContent(raced.effect.content, {
+								...capSettings,
+								onTruncate: undefined,
+							}).content;
+						}
+						if (raced.effect.note) {
+							nextContent = appendToolResultNote(nextContent, raced.effect.note);
+						}
+					}
+				} catch (error) {
+					const normalized = error instanceof Error ? error : new Error(String(error));
+					await lane.emitBatch(
+						[
+							{
+								type: "handler_error",
+								kind: "hook",
+								hook: "tool_result_cap",
+								error: normalized.message,
+								...(normalized.stack === undefined ? {} : { stack: normalized.stack }),
+								lane: lane.name,
+							},
+						],
+						drive.context,
+					);
+				} finally {
+					if (onAbort) drive.gate.signal.removeEventListener("abort", onAbort);
+				}
+			}
+			finalized.result = { ...finalized.result, content: nextContent };
+		}
+	}
 	return { toolCall: finalized.toolCall, message: createToolResultMessage(finalized), terminate: finalized.terminate };
 }
 

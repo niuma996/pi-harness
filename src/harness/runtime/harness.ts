@@ -6,13 +6,24 @@ import type {
 	AgentHarnessOptions,
 	AgentLane,
 	GlobalConfigEventPayload,
+	HarnessEvent,
 	LaneInfo,
 	OpenOperation,
 	Resources,
+	SessionSnapshot,
+	ToolConfigurationUpdate,
+	WatchHandle,
 } from "../agent-harness.ts";
 import { type CompactionSettings, DEFAULT_COMPACTION_SETTINGS } from "../compaction/compaction.ts";
-import { DEFAULT_RETRY_POLICY, validateCompactionSettings, validateRetryPolicy, validateToolNames } from "../config.ts";
-import type { Context } from "../context.ts";
+import {
+	DEFAULT_RETRY_POLICY,
+	validateCompactionSettings,
+	validateMaxTurns,
+	validateRetryPolicy,
+	validateToolNames,
+	validateToolResultCapSettings,
+} from "../config.ts";
+import { awaitWithContext, type Context } from "../context.ts";
 import { HarnessEventBus } from "../events.ts";
 import { HookRegistry } from "../hooks.ts";
 import { convertToLlm } from "../messages.ts";
@@ -23,7 +34,20 @@ import { branchTip, deleteValue, entryLabel, laneConfig, laneState, sessionName,
 import type { AgentHarnessStreamOptions, AgentHarnessTool } from "../types.ts";
 import { Lane } from "./lane.ts";
 import { readLaneStorage, restoreLaneState, restoreSession } from "./restore.ts";
-import { type Config, type LaneState, SliceNotImplemented } from "./types.ts";
+import { type Config, type LaneState } from "./types.ts";
+
+const SESSION_WATCH_EVENT_TYPES = new Set<HarnessEvent["type"]>([
+	"lane_created",
+	"run_start",
+	"compaction_start",
+	"navigation_start",
+	"operation_abort",
+	"entry_added",
+	"run_end",
+	"compaction_end",
+	"navigation_end",
+	"fault",
+]);
 
 /** Runtime implementation of AgentHarness. The harness manages lanes but is not itself a lane. */
 export class Harness<TContext extends object | undefined> implements AgentHarness<TContext> {
@@ -63,6 +87,12 @@ export class Harness<TContext extends object | undefined> implements AgentHarnes
 				streamOptions: options.streamOptions ?? {},
 				retryPolicy: options.retry ?? DEFAULT_RETRY_POLICY,
 				compaction: options.compaction ?? DEFAULT_COMPACTION_SETTINGS,
+				...(options.compactionPrompts === undefined ? {} : { compactionPrompts: options.compactionPrompts }),
+				...(options.compactionReasoningMode === undefined
+					? {}
+					: { compactionReasoningMode: options.compactionReasoningMode }),
+				...(options.toolResultCap === undefined ? {} : { toolResultCap: options.toolResultCap }),
+				...(options.maxTurns === undefined ? {} : { maxTurns: options.maxTurns }),
 				steeringMode: options.steeringMode ?? "all",
 				followUpMode: options.followUpMode ?? "all",
 				toolExecution: options.toolExecution ?? "parallel",
@@ -228,6 +258,119 @@ export class Harness<TContext extends object | undefined> implements AgentHarnes
 		return this.setConfig("tools", tools, () => ({ type: "config_update", property: "tools" }), context);
 	}
 
+	getSystemPrompt(context: Context): Promise<AgentHarnessOptions<TContext>["systemPrompt"]> {
+		return this.getConfig("systemPrompt", context);
+	}
+
+	setSystemPrompt(systemPrompt: AgentHarnessOptions<TContext>["systemPrompt"], context: Context): Promise<void> {
+		return this.setConfig("systemPrompt", systemPrompt, () => ({ type: "config_update", property: "systemPrompt" }), context);
+	}
+
+	async setToolConfiguration(update: ToolConfigurationUpdate<TContext>, context: Context): Promise<void> {
+		this.assertOpen();
+		if (update.tools !== undefined) validateToolNames(update.tools);
+		const hasTools = update.tools !== undefined;
+		const hasSystemPrompt = Object.hasOwn(update, "systemPrompt");
+		const activeEntries = Object.entries(update.activeTools ?? {});
+		if (!hasTools && !hasSystemPrompt && activeEntries.length === 0) return;
+
+		const applyConfigStore = (): void => {
+			if (!hasTools && !hasSystemPrompt) return;
+			this.configStore.value = {
+				...this.configStore.value,
+				...(hasTools ? { tools: update.tools } : {}),
+				...(hasSystemPrompt ? { systemPrompt: update.systemPrompt } : {}),
+			};
+		};
+		const configEvents = (): HarnessEvent[] => [
+			...(hasTools ? [{ type: "config_update" as const, property: "tools" as const }] : []),
+			...(hasSystemPrompt ? [{ type: "config_update" as const, property: "systemPrompt" as const }] : []),
+		];
+
+		if (activeEntries.length === 0) {
+			applyConfigStore();
+			await this.events.emitBatch(configEvents(), context);
+			return;
+		}
+
+		const resolvePlanned = () =>
+			activeEntries.map(([laneName, names]) => {
+				const lane = this.lanesByName.get(laneName);
+				if (lane === undefined) {
+					throw new InvalidLane({
+						lane: laneName,
+						reason: "lane is not attached",
+						message: `Invalid lane ${JSON.stringify(laneName)}: lane is not attached`,
+					});
+				}
+				const previous = lane.state.configuration;
+				const nextNames = [...names];
+				const configuration = { ...previous, activeToolNames: nextNames };
+				return { laneName, lane, previous: previous.activeToolNames, nextNames, configuration };
+			});
+
+		const findIdleBlocker = (planned: ReturnType<typeof resolvePlanned>) => {
+			for (const entry of planned) {
+				const blocker = entry.lane.getIdleBlocker();
+				if (blocker !== undefined) return blocker;
+			}
+			return undefined;
+		};
+
+		while (true) {
+			this.assertOpen();
+			const precheck = resolvePlanned();
+			const preBlocker = findIdleBlocker(precheck);
+			if (preBlocker !== undefined) {
+				await awaitWithContext(Promise.race([preBlocker.owner, preBlocker.change]), context);
+				continue;
+			}
+
+			let retryBlocker: { owner: Promise<void>; change: Promise<void> } | undefined;
+			let delivery: Promise<void> | undefined;
+			try {
+				await this.session.mutate(async (mutator) => {
+					this.assertOpen();
+					const planned = resolvePlanned();
+					const blocker = findIdleBlocker(planned);
+					if (blocker !== undefined) {
+						retryBlocker = blocker;
+						return;
+					}
+					const writes = planned.map(({ laneName, configuration }) => setValue(laneConfig(laneName), configuration));
+					await mutator.commit(writes, context);
+					// Publish lane allowlists (with signalStateChange) and in-memory tools/systemPrompt
+					// in the same turn for subsequent turns/generations.
+					for (const entry of planned) {
+						entry.lane.applyConfiguration(entry.configuration);
+					}
+					applyConfigStore();
+					const events: HarnessEvent[] = [
+						...configEvents(),
+						...planned.map(({ laneName, previous, nextNames }) => ({
+							type: "config_update" as const,
+							lane: laneName,
+							property: "activeTools" as const,
+							previous,
+							value: nextNames,
+						})),
+					];
+					delivery = this.events.emitBatch(events, context);
+				}, context);
+			} catch (error) {
+				if (this.closedError !== undefined) throw this.closedError;
+				if (error instanceof InvalidLane) throw error;
+				throw this.fault(error, context);
+			}
+			if (retryBlocker !== undefined) {
+				await awaitWithContext(Promise.race([retryBlocker.owner, retryBlocker.change]), context);
+				continue;
+			}
+			await delivery;
+			return;
+		}
+	}
+
 	getResources(context: Context): Promise<Resources> {
 		return this.getConfig("resources", context);
 	}
@@ -303,8 +446,42 @@ export class Harness<TContext extends object | undefined> implements AgentHarnes
 		);
 	}
 
-	async watchSession(_context: Context): Promise<never> {
-		throw new SliceNotImplemented("watchSession");
+	async watchSession(context: Context): Promise<WatchHandle<SessionSnapshot>> {
+		this.assertOpen();
+		try {
+			return await this.session.mutate(async () => {
+				this.assertOpen();
+				const watcher = this.events.watch<SessionSnapshot>(
+					{} as SessionSnapshot,
+					(event) => SESSION_WATCH_EVENT_TYPES.has(event.type),
+					context,
+					(resnapshotContext, markBoundary) =>
+						this.session.mutate(async () => {
+							this.assertOpen();
+							const next = this.captureSessionSnapshot();
+							markBoundary();
+							return next;
+						}, resnapshotContext),
+				);
+				try {
+					watcher.snapshot = this.captureSessionSnapshot();
+					return watcher;
+				} catch (error) {
+					watcher.unsubscribe();
+					throw error;
+				}
+			}, context);
+		} catch (error) {
+			if (this.closedError !== undefined) throw this.closedError;
+			throw error;
+		}
+	}
+
+	private captureSessionSnapshot(): SessionSnapshot {
+		return structuredClone({
+			lanes: [...this.lanesByName.values()].map((lane) => lane.snapshotLaneInfo()),
+			faulted: this.faultError !== undefined,
+		});
 	}
 
 	fault(cause: unknown, context: Context): Error {
@@ -381,6 +558,17 @@ export async function createAgentHarness<TContext extends object | undefined = o
 	validateToolNames(tools);
 	validateRetryPolicy(options.retry ?? DEFAULT_RETRY_POLICY);
 	validateCompactionSettings(options.compaction ?? DEFAULT_COMPACTION_SETTINGS);
+	if (
+		options.compactionReasoningMode !== undefined &&
+		options.compactionReasoningMode !== "preserve" &&
+		options.compactionReasoningMode !== "auto"
+	) {
+		throw new TypeError(
+			`Invalid compactionReasoningMode: ${JSON.stringify(options.compactionReasoningMode)}`,
+		);
+	}
+	validateToolResultCapSettings(options.toolResultCap);
+	validateMaxTurns(options.maxTurns);
 	if (
 		options.assistantProgressCommitIntervalMs !== undefined &&
 		(!Number.isFinite(options.assistantProgressCommitIntervalMs) || options.assistantProgressCommitIntervalMs < 0)

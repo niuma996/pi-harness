@@ -83,8 +83,21 @@ function safeJsonStringify(value: unknown): string {
 
 function truncateForSummary(text: string, maxChars: number): string {
 	if (text.length <= maxChars) return text;
-	const truncatedChars = text.length - maxChars;
-	return `${text.slice(0, maxChars)}\n\n[... ${truncatedChars} more characters truncated]`;
+	let headLen = Math.floor(maxChars * 0.65);
+	let tailLen = maxChars - headLen;
+	if (headLen > 0 && headLen < text.length) {
+		const prev = text.charCodeAt(headLen - 1);
+		if (prev >= 0xd800 && prev <= 0xdbff) headLen -= 1;
+	}
+	if (tailLen > 0 && text.length - tailLen > headLen) {
+		const curr = text.charCodeAt(text.length - tailLen);
+		if (curr >= 0xdc00 && curr <= 0xdfff) tailLen -= 1;
+	}
+	const omitted = text.length - headLen - tailLen;
+	const marker = `[... ${omitted} more characters truncated]`;
+	return tailLen > 0
+		? `${text.slice(0, headLen)}\n\n${marker}\n\n${text.slice(text.length - tailLen)}`
+		: `${text.slice(0, headLen)}\n\n${marker}`;
 }
 
 /** Serialize LLM messages to plain text for summarization prompts. */

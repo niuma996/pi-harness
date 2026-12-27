@@ -21,7 +21,7 @@ export function buildContextEntries(pathEntries: readonly Entry[]): Entry[] {
 	return compaction === undefined ? [...pathEntries] : [compaction, ...pathEntries.slice(compactionIndex + 1)];
 }
 
-function isContextMessage(message: AgentMessage): boolean {
+export function isContextMessage(message: AgentMessage): boolean {
 	return (
 		message.role !== "assistant" ||
 		(message.stopReason !== "error" && message.stopReason !== "aborted" && message.stopReason !== "deferred")
